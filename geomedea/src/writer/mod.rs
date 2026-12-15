@@ -347,7 +347,7 @@ impl<'d, W: Write + Seek, PE: PageEncoder<W>> FeatureWriter<'d, W, PE> {
             CurrentPage::Started { page }
         };
 
-        std::mem::swap(&mut self.current_page, &mut Some(next_page));
+        self.current_page = Some(next_page);
         Ok(())
     }
 }

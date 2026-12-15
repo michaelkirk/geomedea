@@ -173,7 +173,7 @@ impl<'r, R: Read + 'r> PageDecoder<'r, R> for ZstdPageDecoder<R> {
     }
 }
 
-impl<'r, R: Read + 'r> Read for ZstdPageDecoder<R> {
+impl<R: Read> Read for ZstdPageDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         Read::read(&mut self.zstd_decoder, buf)
     }

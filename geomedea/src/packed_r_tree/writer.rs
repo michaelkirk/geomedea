@@ -128,7 +128,7 @@ mod tests {
         let root: Bounds = deserialize_from(&mut reader).unwrap();
         assert_eq!(root, wkt!(RECT(0 0,32 32)));
 
-        let level_1 = vec![
+        let level_1 = [
             deserialize_from::<_, Bounds>(&mut reader).unwrap(),
             deserialize_from::<_, Bounds>(&mut reader).unwrap(),
         ];

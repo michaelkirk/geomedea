@@ -20,6 +20,8 @@ struct Inner {
 }
 
 impl RangeFetcher {
+    // HttpClient is only Send on native.
+    #[cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
     pub fn new(client: HttpClient, prefix: Bytes) -> Self {
         Self {
             inner: Arc::new(Inner {

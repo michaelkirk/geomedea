@@ -1060,7 +1060,7 @@ mod tests {
                     // might be nice to map this to a Hash or something...
                     log::debug!("normalizing nested json to string");
                     let json_string = serde_json::to_string(object_value).unwrap();
-                    std::mem::swap(value, &mut serde_json::Value::String(json_string));
+                    *value = serde_json::Value::String(json_string);
                 }
                 if let serde_json::Value::Number(number_value) = value {
                     normalize_number(number_value);

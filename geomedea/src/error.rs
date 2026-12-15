@@ -12,5 +12,9 @@ pub enum Error {
     FeatureCountMismatch { found: u64, expected: u64 },
     #[error(transparent)]
     HTTP(#[from] streaming_http_range_client::Error),
+    #[error("Not a geomedea file")]
+    NotGeomedea,
+    #[error("Unsupported geomedea format version: {0}")]
+    UnsupportedFormatVersion(u8),
 }
 pub type Result<T> = std::result::Result<T, Error>;

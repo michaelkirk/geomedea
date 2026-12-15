@@ -50,8 +50,16 @@ impl<'a> CountingDeserializer<'a> {
         &mut self,
         label: impl Into<String>,
     ) -> Result<Counted<'a, D>> {
+        self.read_counted(label, |reader| deserialize_from(reader))
+    }
+
+    fn read_counted<T>(
+        &mut self,
+        label: impl Into<String>,
+        read: impl FnOnce(&mut CountingReader<&'a [u8]>) -> Result<T>,
+    ) -> Result<Counted<'a, T>> {
         let start = self.counting_reader.total_bytes_read() as usize;
-        let item: D = deserialize_from(&mut self.counting_reader)?;
+        let item = read(&mut self.counting_reader)?;
         let location = start..self.counting_reader.total_bytes_read() as usize;
         Ok(Counted {
             label: label.into(),
@@ -149,7 +157,7 @@ impl<'a> Inspector<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self> {
         let mut deserializer = CountingDeserializer::new(bytes);
 
-        let header = deserializer.deserialize::<Header>("header")?;
+        let header = deserializer.read_counted("header", |reader| Header::read_from(reader))?;
         let tree = PackedRTree::new(header.item.feature_count);
         let index = deserializer.deserialize_index(
             tree.index_size() as usize,
@@ -241,31 +249,32 @@ mod tests {
         let output = format!("{:?}", inspector);
         println!("{}", output);
         let expected = r#"== header ==
-0..17 (17 bytes): 0x[00, 02, 00, 00, 00, 00, 00, 00, 00, 03, 00, 00, 00, 00, 00, 00, 00]:
+0..21 (21 bytes): 0x[67, 6D, 64, 02, 00, 02, 00, 00, 00, 00, 00, 00, 00, 03, 00, 00, 00, 00, 00, 00, 00]:
 Header {
+    format_version: V2,
     is_compressed: false,
     page_count: 2,
     feature_count: 3,
 }
 == index ==
-17..129 (112 bytes): 0x[80, 69, 67, FF, 00, D3, CE, FE, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 77, 8E, 06, 00, 0E, 27, 07, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 80, 96, 98, 00, 00, 2D, 31, 01, 00, 00, 00, 00, 00, 00, 00, 00, 40, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 80, 69, 67, FF, 00, D3, CE, FE, 8C, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]:
+21..133 (112 bytes): 0x[80, 69, 67, FF, 00, D3, CE, FE, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 77, 8E, 06, 00, 0E, 27, 07, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 80, 96, 98, 00, 00, 2D, 31, 01, 00, 00, 00, 00, 00, 00, 00, 00, 40, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 80, 69, 67, FF, 00, D3, CE, FE, 8C, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]:
 level 0: 0x[80, 69, 67, FF, 00, D3, CE, FE, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
 Node { bounds: RECT(-1 -2,11 12), offset: FeatureLocation { page_starting_offset: 0, feature_offset: 0 } }
 level 1: 0x[80, 77, 8E, 06, 00, 0E, 27, 07, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 80, 96, 98, 00, 00, 2D, 31, 01, 00, 00, 00, 00, 00, 00, 00, 00, 40, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 80, 69, 67, FF, 00, D3, CE, FE, 8C, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
 Node { bounds: RECT(11 12,11 12), offset: FeatureLocation { page_starting_offset: 0, feature_offset: 0 } }, Node { bounds: RECT(1 2,1 2), offset: FeatureLocation { page_starting_offset: 0, feature_offset: 64 } }, Node { bounds: RECT(-1 -2,-1 -2), offset: FeatureLocation { page_starting_offset: 140, feature_offset: 0 } }
 
 == page #0 ==
-129..141 (12 bytes): 0x[80, 00, 00, 00, 80, 00, 00, 00, 02, 00, 00, 00]:
+133..145 (12 bytes): 0x[80, 00, 00, 00, 80, 00, 00, 00, 02, 00, 00, 00]:
 PageHeader {
     encoded_page_length: 128,
     decoded_page_length: 128,
     feature_count: 2,
 }
 == feature #0 len ==
-141..149 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
+145..153 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
 56
 == feature #0 ==
-149..205 (56 bytes): 0x[00, 00, 00, 00, 80, 77, 8E, 06, 00, 0E, 27, 07, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 31]:
+153..209 (56 bytes): 0x[00, 00, 00, 00, 80, 77, 8E, 06, 00, 0E, 27, 07, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 31]:
 Feature {
     geometry: POINT(11 12),
     properties: Properties {
@@ -275,10 +284,10 @@ Feature {
     },
 }
 == feature #1 len ==
-205..213 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
+209..217 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
 56
 == feature #1 ==
-213..269 (56 bytes): 0x[00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 30]:
+217..273 (56 bytes): 0x[00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 30]:
 Feature {
     geometry: POINT(1 2),
     properties: Properties {
@@ -288,17 +297,17 @@ Feature {
     },
 }
 == page #1 ==
-269..281 (12 bytes): 0x[40, 00, 00, 00, 40, 00, 00, 00, 01, 00, 00, 00]:
+273..285 (12 bytes): 0x[40, 00, 00, 00, 40, 00, 00, 00, 01, 00, 00, 00]:
 PageHeader {
     encoded_page_length: 64,
     decoded_page_length: 64,
     feature_count: 1,
 }
 == feature #0 len ==
-281..289 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
+285..293 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
 56
 == feature #0 ==
-289..345 (56 bytes): 0x[00, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 32]:
+293..349 (56 bytes): 0x[00, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 32]:
 Feature {
     geometry: POINT(-1 -2),
     properties: Properties {

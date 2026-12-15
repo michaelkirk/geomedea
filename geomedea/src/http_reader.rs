@@ -1,7 +1,7 @@
 use crate::feature::Feature;
 use crate::io::async_ruszstd::MyRuzstdDecoder;
 use crate::packed_r_tree::{Node, PackedRTree, PackedRTreeHttpReader};
-use crate::{deserialize_from, serialized_size, Bounds, Header, Result, DEFAULT_PAGE_SIZE_GOAL};
+use crate::{deserialize_from, Bounds, FormatVersion, Header, Result, DEFAULT_PAGE_SIZE_GOAL};
 use crate::{FeatureLocation, PageHeader};
 use bytes::{Bytes, BytesMut};
 use futures_util::{Stream, StreamExt};
@@ -41,24 +41,21 @@ impl HttpReader {
         }
 
         let overfetch_by = estimate_index_size(3) as u64;
+        let max_header_len = Header::encoded_len_for(FormatVersion::V2);
         http_client
-            .set_range(0..(Self::header_size() + overfetch_by))
+            .set_range(0..(max_header_len + overfetch_by))
             .await?;
-        let mut header_bytes = vec![0u8; Self::header_size() as usize];
 
+        let mut header_bytes = vec![0u8; 1];
         http_client.read_exact(&mut header_bytes).await?;
-        let header = deserialize_from(&*header_bytes)?;
+        let format_version = FormatVersion::starting_with(header_bytes[0]);
+        header_bytes.resize(Header::encoded_len_for(format_version) as usize, 0);
+        http_client.read_exact(&mut header_bytes[1..]).await?;
+        let header = Header::read_from(header_bytes.as_slice())?;
         Ok(Self {
             http_client,
             header,
         })
-    }
-
-    // TODO: usize?
-    fn header_size() -> u64 {
-        let header = Header::default();
-        serialized_size(&header)
-            .expect("calculation of serialization size of default header should succeed")
     }
 
     pub async fn select_all(&mut self) -> Result<FeatureStream> {
@@ -71,7 +68,7 @@ impl HttpReader {
         let index_size = PackedRTree::new(features_count).index_size();
 
         // fast forward over index, and request all the feature data.
-        let feature_base = Self::header_size() + index_size;
+        let feature_base = self.header.encoded_len() + index_size;
         debug!("features_count: {features_count:?} index_size: {index_size:?} feature_base: {feature_base:?}");
         http_client
             .seek_to_range(HttpRange::RangeFrom(feature_base..))
@@ -91,7 +88,7 @@ impl HttpReader {
             warn!("features_count == 0");
         }
         debug!("feature_count: {feature_count:?}");
-        let index_starting_offset = Self::header_size();
+        let index_starting_offset = self.header.encoded_len();
 
         let mut index_reader =
             PackedRTreeHttpReader::new(feature_count, http_client, index_starting_offset);
@@ -706,7 +703,30 @@ impl Stream for FeatureStream {
 mod test {
     use super::*;
     use crate::feature::PropertyValue;
-    use crate::{ensure_logging, wkt, Geometry, LngLat};
+    use crate::{ensure_logging, wkt, Error, Geometry, LngLat, MAGIC};
+
+    #[tokio::test]
+    async fn rejects_unsupported_version_before_parsing_header() {
+        let with_garbage_header = |version: u8| {
+            let mut bytes = MAGIC.to_vec();
+            bytes.push(version);
+            bytes.extend([0xff; 1024]);
+            bytes
+        };
+
+        let err = HttpReader::test_reader(&with_garbage_header(FormatVersion::V2 as u8))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::BincodeDecode(_)), "{err:?}");
+
+        let err = HttpReader::test_reader(&with_garbage_header(255))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::UnsupportedFormatVersion(255)),
+            "{err:?}"
+        );
+    }
 
     #[tokio::test]
     async fn select_all_uncompressed() {

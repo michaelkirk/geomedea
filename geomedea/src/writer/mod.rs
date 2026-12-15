@@ -28,11 +28,7 @@ pub struct Writer<W: Write> {
 
 impl<W: Write> Writer<W> {
     pub fn new(inner: W, is_compressed: bool) -> Result<Self> {
-        let header = Header {
-            is_compressed,
-            page_count: 0,
-            feature_count: 0,
-        };
+        let header = Header::new(is_compressed);
         Ok(Self {
             inner,
             feature_tempfile: CountingWriter::new(BufWriter::new(tempfile()?), "feature_tempfile"),
@@ -110,8 +106,7 @@ impl<W: Write> Writer<W> {
 
         self.header.page_count = page_headers.len() as u64;
 
-        // write file header
-        serialize_into(&mut self.inner, &self.header)?;
+        self.header.write_to(&mut self.inner)?;
 
         // write index
         packed_r_tree.write(&mut self.inner)?;
@@ -433,9 +428,9 @@ mod tests {
             }
 
             if is_compressed {
-                assert_eq!(337, output.len());
+                assert_eq!(341, output.len());
             } else {
-                assert_eq!(317, output.len());
+                assert_eq!(321, output.len());
             }
         }
     }

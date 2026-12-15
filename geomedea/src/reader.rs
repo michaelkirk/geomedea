@@ -1,8 +1,7 @@
 use crate::io::CountingReader;
 use crate::packed_r_tree::{PackedRTree, PackedRTreeReader};
 use crate::{
-    deserialize_from, serialized_size, Bounds, Error, Feature, FeatureLocation, Header, PageHeader,
-    Result,
+    deserialize_from, Bounds, Error, Feature, FeatureLocation, Header, PageHeader, Result,
 };
 use ruzstd::{decoding::FrameDecoder, decoding::StreamingDecoder as ZstdDecoder};
 use std::io::{Read, Take};
@@ -284,14 +283,14 @@ impl FileInfo {
     pub fn index_size(&self) -> u64 {
         self.index_size
     }
-    pub fn header_size(&self) -> Result<u64> {
-        serialized_size(&self.header)
+    pub fn header_size(&self) -> u64 {
+        self.header.encoded_len()
     }
 }
 
 impl<'r, R: Read + 'r> Reader<'r, R> {
     pub fn new(mut reader: R) -> Result<Self> {
-        let header: Header = deserialize_from(&mut reader)?;
+        let header = Header::read_from(&mut reader)?;
         Ok(Self {
             inner: reader,
             header,

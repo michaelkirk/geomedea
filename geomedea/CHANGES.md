@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Fix: HTTP reads failed when a page's zstd header arrived in pieces.
 - BREAKING: changed the internals of how Feature properties are encoded to save a little space.
   - <https://github.com/michaelkirk/geomedea/pull/7>
 - Add geomedea read support for WebAssembly.

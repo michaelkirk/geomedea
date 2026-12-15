@@ -109,18 +109,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c02d123df017efcdfbd739ef81735b36c5ba83ec3c59c80a9d7ecc718f92e50"
 
 [[package]]
-name = "async-compression"
-version = "0.4.25"
-source = "git+https://github.com/michaelkirk/async-compression?branch=mkirk%2Fexternal-decoder#ca8895ba5cd68ec48e79fae1c339c1556a28eeda"
-dependencies = [
- "futures-core",
- "futures-io",
- "memchr",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
 name = "async-speed-limit"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -757,7 +745,6 @@ name = "geomedea"
 version = "0.3.0-beta.2"
 dependencies = [
  "approx",
- "async-compression",
  "async-stream",
  "async-trait",
  "bincode",

@@ -21,10 +21,10 @@ impl<R> Debug for MyRuzstdDecoder<R> {
 }
 
 impl<R: AsyncRead + Unpin> MyRuzstdDecoder<R> {
-    pub fn new(reader: R) -> Self {
+    pub fn new(reader: R, frame_decoder: FrameDecoder) -> Self {
         Self {
             reader: BufReader::new(reader),
-            frame: FrameBuffer::new(FrameDecoder::new()),
+            frame: FrameBuffer::new(frame_decoder),
         }
     }
 
@@ -141,7 +141,7 @@ mod tests {
         let (first_read, rest) = compressed.split_at(3);
         let reader = AsyncReadExt::chain(first_read, rest);
 
-        let mut decoder = MyRuzstdDecoder::new(reader);
+        let mut decoder = MyRuzstdDecoder::new(reader, FrameDecoder::new());
         let mut decoded = vec![0; content.len()];
         decoder.read_exact(&mut decoded).await.unwrap();
         assert_eq!(decoded, content);

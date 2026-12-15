@@ -24,6 +24,8 @@ pub struct Writer<W: Write> {
     /// How many bytes before rolling over to a new page, note we don't switch to a new page until
     /// after this limit is hit, so pages will be slightly larger than this size.
     page_size_goal: u64,
+    /// Train a zstd dictionary of this many bytes, shared by all pages.
+    dictionary_size: Option<usize>,
 }
 
 impl<W: Write> Writer<W> {
@@ -36,6 +38,7 @@ impl<W: Write> Writer<W> {
             extent: Bounds::empty(),
             header,
             page_size_goal: DEFAULT_PAGE_SIZE_GOAL,
+            dictionary_size: None,
         })
     }
 
@@ -45,6 +48,15 @@ impl<W: Write> Writer<W> {
 
     pub fn set_page_size_goal(&mut self, page_size_goal: u64) {
         self.page_size_goal = page_size_goal;
+    }
+
+    /// Compress pages with a zstd dictionary of `dictionary_size` bytes trained on this file's features.
+    pub fn set_dictionary_size(&mut self, dictionary_size: usize) {
+        assert!(
+            self.header.is_compressed,
+            "a dictionary requires compression"
+        );
+        self.dictionary_size = Some(dictionary_size);
     }
 
     pub fn add_feature(&mut self, feature: &Feature) -> Result<()> {
@@ -62,6 +74,7 @@ impl<W: Write> Writer<W> {
 
     // TODO: do on drop?
     pub fn finish(mut self) -> Result<W> {
+        let total_feature_bytes = self.feature_tempfile.total_bytes_written();
         let mut feature_buffer = self
             .feature_tempfile
             .into_inner()
@@ -77,11 +90,22 @@ impl<W: Write> Writer<W> {
             hb.cmp(&ha)
         });
 
+        let dictionary = match self.dictionary_size {
+            Some(dictionary_size) => Self::train_dictionary(
+                &self.feature_entries,
+                &mut feature_reader,
+                total_feature_bytes,
+                dictionary_size,
+            )?,
+            None => vec![],
+        };
+
         let (pages, page_contents) = {
             if self.header.is_compressed {
                 let mut page_writer = FeatureWriter::<_, ZstdPageEncoder<_>>::new(
                     BufWriter::new(tempfile()?),
                     self.page_size_goal,
+                    &dictionary,
                 );
                 page_writer.write_features(&self.feature_entries, &mut feature_reader)?;
                 page_writer.finish()?
@@ -89,6 +113,7 @@ impl<W: Write> Writer<W> {
                 let mut page_writer = FeatureWriter::<_, UncompressedPageEncoder<_>>::new(
                     BufWriter::new(tempfile()?),
                     self.page_size_goal,
+                    &dictionary,
                 );
                 page_writer.write_features(&self.feature_entries, &mut feature_reader)?;
                 page_writer.finish()?
@@ -107,9 +132,12 @@ impl<W: Write> Writer<W> {
         self.header.feature_data_len = page_offset;
         self.header.page_size_goal =
             u32::try_from(self.page_size_goal).expect("page_size_goal must fit in u32");
+        self.header.dictionary_len =
+            u32::try_from(dictionary.len()).expect("dictionary must fit in u32");
 
         self.header.write_to(&mut self.inner)?;
         packed_r_tree.write(&mut self.inner)?;
+        self.inner.write_all(&dictionary)?;
 
         // Copy ordered features from tmp location to after the index
         let mut page_contents = page_contents.into_inner().map_err(|r| r.into_error())?;
@@ -128,10 +156,31 @@ impl<W: Write> Writer<W> {
         self.inner.flush()?;
         Ok(self.inner)
     }
+
+    /// Samples features evenly along the (sorted) file, about 100x the dictionary size, as zstd recommends.
+    fn train_dictionary<R: Read + Seek>(
+        feature_entries: &[FeatureEntry],
+        mut feature_reader: R,
+        total_feature_bytes: u64,
+        dictionary_size: usize,
+    ) -> Result<Vec<u8>> {
+        let sample_budget = dictionary_size as u64 * 100;
+        let stride = total_feature_bytes.div_ceil(sample_budget).max(1) as usize;
+        let mut samples = vec![];
+        for entry in feature_entries.iter().step_by(stride) {
+            feature_reader.seek(SeekFrom::Start(entry.tmp_offset))?;
+            let feature: Feature = deserialize_from(&mut feature_reader)?;
+            // Match the page layout: each feature is prefixed by its length.
+            let mut sample = serialized_size(&feature)?.to_le_bytes().to_vec();
+            serialize_into(&mut sample, &feature)?;
+            samples.push(sample);
+        }
+        Ok(zstd::dict::from_samples(&samples, dictionary_size)?)
+    }
 }
 
 trait PageEncoder<W: Write>: Write + Sized {
-    fn new(inner: W) -> Result<Self>;
+    fn new(inner: W, dictionary: &[u8]) -> Result<Self>;
     fn total_bytes_in(&self) -> u64;
     #[allow(unused)]
     fn total_bytes_out(&self) -> u64;
@@ -159,8 +208,8 @@ struct Page<W: Write, PE: PageEncoder<W>> {
 }
 
 impl<W: Write + Seek, PE: PageEncoder<W>> Page<W, PE> {
-    pub fn new(page_id: u32, writer: W) -> Result<Self> {
-        let encoder = PE::new(writer)?;
+    pub fn new(page_id: u32, writer: W, dictionary: &[u8]) -> Result<Self> {
+        let encoder = PE::new(writer, dictionary)?;
         Ok(Self {
             page_id,
             bounds: Bounds::empty(),
@@ -204,19 +253,21 @@ impl<W: Write + Seek, PE: PageEncoder<W>> Page<W, PE> {
     }
 }
 
-struct FeatureWriter<W: Write, PE: PageEncoder<W>> {
+struct FeatureWriter<'d, W: Write, PE: PageEncoder<W>> {
+    dictionary: &'d [u8],
     current_page: Option<CurrentPage<W, PE>>,
     finished_pages: Vec<(PageHeader, Bounds)>,
     page_size_goal: u64,
 }
 
-impl<W: Write + Seek, PE: PageEncoder<W>> FeatureWriter<W, PE> {
-    fn new(writer: W, page_size_goal: u64) -> Self {
+impl<'d, W: Write + Seek, PE: PageEncoder<W>> FeatureWriter<'d, W, PE> {
+    fn new(writer: W, page_size_goal: u64, dictionary: &'d [u8]) -> Self {
         let current_page = CurrentPage::Unstarted {
             writer,
             next_page_id: 0,
         };
         Self {
+            dictionary,
             current_page: Some(current_page),
             finished_pages: vec![],
             page_size_goal,
@@ -270,7 +321,7 @@ impl<W: Write + Seek, PE: PageEncoder<W>> FeatureWriter<W, PE> {
             CurrentPage::Unstarted {
                 writer,
                 next_page_id,
-            } => Page::new(next_page_id, writer)?,
+            } => Page::new(next_page_id, writer, self.dictionary)?,
         };
 
         let page_size = page.add_feature(feature)?;
@@ -306,10 +357,10 @@ struct ZstdPageEncoder<W: Write> {
 }
 
 impl<W: Write> PageEncoder<W> for ZstdPageEncoder<W> {
-    fn new(write: W) -> Result<Self> {
+    fn new(write: W, dictionary: &[u8]) -> Result<Self> {
         let counting_writer = CountingWriter::new(write, "ZstdPageEncoder output");
         let counting_zstd_encoder = CountingWriter::new(
-            zstd::Encoder::new(counting_writer, 0)?,
+            zstd::Encoder::with_dictionary(counting_writer, 0, dictionary)?,
             "ZstdPageEncoder input",
         );
         Ok(Self {
@@ -348,7 +399,11 @@ struct UncompressedPageEncoder<W: Write> {
 }
 
 impl<W: Write> PageEncoder<W> for UncompressedPageEncoder<W> {
-    fn new(inner: W) -> Result<Self> {
+    fn new(inner: W, dictionary: &[u8]) -> Result<Self> {
+        assert!(
+            dictionary.is_empty(),
+            "uncompressed pages can't use a dictionary"
+        );
         Ok(Self {
             inner: CountingWriter::new(inner, "UncompressedPageEncoder"),
         })

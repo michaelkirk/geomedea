@@ -10,6 +10,14 @@ pub fn small_pages(feature_count: usize, is_compressed: bool) -> Vec<u8> {
     _points(feature_count, writer)
 }
 
+pub fn small_pages_with_dictionary(feature_count: usize) -> Vec<u8> {
+    let output = vec![];
+    let mut writer = Writer::new(output, true).unwrap();
+    writer.set_page_size_goal(1024);
+    writer.set_dictionary_size(1024);
+    _points(feature_count, writer)
+}
+
 pub fn points(feature_count: usize, is_compressed: bool) -> Vec<u8> {
     let output = vec![];
     let writer = Writer::new(output, is_compressed).unwrap();

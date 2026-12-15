@@ -178,8 +178,8 @@ impl Header {
             return Err(Error::UnsupportedFormatVersion(version));
         }
         let header: Self = deserialize_from(reader)?;
-        if header.dictionary_len > 0 {
-            return Err(Error::InvalidHeader("dictionaries aren't supported"));
+        if !header.is_compressed && header.dictionary_len > 0 {
+            return Err(Error::InvalidHeader("dictionary without compression"));
         }
         Ok(header)
     }

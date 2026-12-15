@@ -1,8 +1,9 @@
 use crate::{deserialize_from, serialized_size, Error, Result};
 use bytes::Bytes;
-use ruzstd::decoding::StreamingDecoder;
+use ruzstd::decoding::{Dictionary, FrameDecoder, StreamingDecoder};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct PageHeader {
@@ -64,18 +65,36 @@ impl PageHeader {
 }
 
 /// How page contents are encoded.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum Compression {
     None,
     Zstd,
+    ZstdWithDictionary(Arc<[u8]>),
 }
 
 impl Compression {
-    pub fn new(is_compressed: bool) -> Self {
-        match is_compressed {
-            true => Self::Zstd,
-            false => Self::None,
+    pub fn new(is_compressed: bool, dictionary: Vec<u8>) -> Result<Self> {
+        Ok(match (is_compressed, dictionary.is_empty()) {
+            (false, _) => Self::None,
+            (true, true) => Self::Zstd,
+            (true, false) => {
+                // Validate up front so page decoding can't fail on a bad dictionary.
+                Dictionary::decode_dict(&dictionary).map_err(invalid_data)?;
+                Self::ZstdWithDictionary(dictionary.into())
+            }
+        })
+    }
+
+    /// A zstd frame decoder with this file's dictionary, if any.
+    pub fn frame_decoder(&self) -> FrameDecoder {
+        let mut decoder = FrameDecoder::new();
+        if let Self::ZstdWithDictionary(dictionary) = self {
+            let dictionary = Dictionary::decode_dict(dictionary).expect("validated in `new`");
+            decoder
+                .add_dict(dictionary)
+                .expect("add_dict is infallible");
         }
+        decoder
     }
 
     /// Decodes a page's content, as stored after its header.
@@ -84,7 +103,7 @@ impl Compression {
             return Ok(content);
         }
         let mut decoded = Vec::with_capacity(decoded_page_length as usize);
-        StreamingDecoder::new(content.as_ref())
+        StreamingDecoder::new_with_decoder(content.as_ref(), self.frame_decoder())
             .map_err(invalid_data)?
             .read_to_end(&mut decoded)?;
         Ok(decoded.into())

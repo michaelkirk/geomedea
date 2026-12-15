@@ -91,6 +91,10 @@ impl<W: Write> GeozeroWriter<W> {
         self.inner.set_page_size_goal(bytes);
     }
 
+    pub fn set_dictionary_size(&mut self, bytes: usize) {
+        self.inner.set_dictionary_size(bytes);
+    }
+
     pub fn finish(mut self) -> GeozeroResult<()> {
         if self.is_feature_processor {
             assert!(

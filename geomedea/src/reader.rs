@@ -145,8 +145,12 @@ struct ZstdPageDecoder<R: Read> {
 }
 
 impl<R: Read> ZstdPageDecoder<R> {
-    fn new(read: Take<CountingReader<R>>, decoded_page_length: u32) -> Result<Self> {
-        let zstd_decoder = ZstdDecoder::new(read)
+    fn new(
+        read: Take<CountingReader<R>>,
+        decoded_page_length: u32,
+        frame_decoder: FrameDecoder,
+    ) -> Result<Self> {
+        let zstd_decoder = ZstdDecoder::new_with_decoder(read, frame_decoder)
             .map_err(|e| {
                 Error::IO(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -236,6 +240,13 @@ impl<'r, R: Read + 'r> Reader<'r, R> {
         })
     }
 
+    /// Reads the dictionary, which follows the index.
+    fn read_compression(header: &Header, reader: &mut R) -> Result<Compression> {
+        let mut dictionary = vec![0; header.dictionary_len() as usize];
+        reader.read_exact(&mut dictionary)?;
+        Compression::new(header.is_compressed, dictionary)
+    }
+
     pub fn header(&self) -> &Header {
         &self.header
     }
@@ -248,13 +259,13 @@ impl<'r, R: Read + 'r> Reader<'r, R> {
     }
 
     pub fn select_all(self) -> Result<FeatureIter<'r, R>> {
-        let reader = {
+        let mut reader = {
             let index_size = self.header.index().index_size();
             let mut index_reader = self.inner.take(index_size);
             std::io::copy(&mut index_reader, &mut std::io::sink())?;
             index_reader.into_inner()
         };
-        let compression = Compression::new(self.header.is_compressed);
+        let compression = Self::read_compression(&self.header, &mut reader)?;
         let page_reader = PageReader::new(reader, compression)?;
         Ok(FeatureIter {
             selection: Selection::All {
@@ -265,7 +276,7 @@ impl<'r, R: Read + 'r> Reader<'r, R> {
     }
 
     pub fn select_bbox(self, bounds: &Bounds) -> Result<FeatureIter<'r, R>> {
-        let (page_offsets, reader) = {
+        let (page_offsets, mut reader) = {
             let index = self.header.index();
             let mut index_reader = self.inner.take(index.index_size());
             let rtree_reader = PackedRTreeReader::new(index, &mut index_reader);
@@ -276,7 +287,7 @@ impl<'r, R: Read + 'r> Reader<'r, R> {
             std::io::copy(&mut index_reader, &mut std::io::sink())?;
             (page_offsets, index_reader.into_inner())
         };
-        let compression = Compression::new(self.header.is_compressed);
+        let compression = Self::read_compression(&self.header, &mut reader)?;
         let page_reader = PageReader::new(reader, compression)?;
         Ok(FeatureIter {
             selection: Selection::Bbox {
@@ -298,10 +309,12 @@ fn new_page_decoder<'r, R: Read + 'r>(
         Compression::None => Box::new(UncompressedPageDecoder::new(inner)),
         // else we error when trying to read the header from an empty reader.
         // zstd does not require this workaround - is this a bug in ruzstd?
-        Compression::Zstd if decoded_page_length == 0 => {
+        Compression::Zstd | Compression::ZstdWithDictionary(_) if decoded_page_length == 0 => {
             Box::new(UncompressedPageDecoder::new(inner))
         }
-        Compression::Zstd => Box::new(ZstdPageDecoder::<R>::new(inner, decoded_page_length)?),
+        Compression::Zstd | Compression::ZstdWithDictionary(_) => Box::new(
+            ZstdPageDecoder::<R>::new(inner, decoded_page_length, compression.frame_decoder())?,
+        ),
     };
     Ok(page_decoder)
 }
@@ -360,6 +373,7 @@ impl<R: Read> FeatureIter<'_, R> {
 #[cfg(feature = "writer")]
 mod tests {
     use super::*;
+    use crate::geometry::Bounded;
     use crate::{ensure_logging, test_data, wkt, Geometry};
 
     #[test]
@@ -449,6 +463,32 @@ mod tests {
             &wkt!(POINT(1 1)).into()
         );
         assert!(features.try_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn dictionary() {
+        let bytes = test_data::small_pages_with_dictionary(1000);
+        let reader = Reader::new(bytes.as_slice()).unwrap();
+        assert!(reader.header().dictionary_len() > 0);
+        assert!(reader.header().page_count > 1);
+
+        let mut features = reader.select_all().unwrap();
+        let mut count = 0;
+        while let Some(feature) = features.try_next().unwrap() {
+            assert!(feature.property("name").is_some());
+            count += 1;
+        }
+        assert_eq!(count, 1000);
+
+        let reader = Reader::new(bytes.as_slice()).unwrap();
+        let bounds = wkt!(RECT(100 100,199 199));
+        let mut features = reader.select_bbox(&bounds).unwrap();
+        let mut count = 0;
+        while let Some(feature) = features.try_next().unwrap() {
+            assert!(bounds.intersects(&feature.geometry().bounds()));
+            count += 1;
+        }
+        assert_eq!(count, 100);
     }
 
     #[test]

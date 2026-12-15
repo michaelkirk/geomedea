@@ -3,6 +3,7 @@
 - BREAKING: new file format (version 2). Files written by earlier versions can't be read and must be regenerated.
   - Files start with magic bytes and a format version.
   - The spatial index has one leaf per page rather than one per feature.
+  - Pages can share a zstd dictionary trained on the file's features. See `Writer::set_dictionary_size`.
 - BREAKING: `HttpReader::select_bbox` no longer returns features in file order.
 - Fetch index nodes and pages concurrently over HTTP. See `HttpReader::set_max_concurrent_requests`.
 - Fix: HTTP reads failed when a page's zstd header arrived in pieces.

@@ -1,17 +1,18 @@
-use criterion::{criterion_group, criterion_main, BatchSize, Criterion};
+mod common;
+
+use common::{Config, CONFIGS};
+use criterion::{criterion_group, criterion_main, Criterion};
 pub use geomedea::{Bounds, LngLat, Reader};
 use geomedea_geozero::geozero::{geojson::GeoJsonReader, GeozeroDatasource};
-use geomedea_geozero::GeomedeaWriter;
 use std::fs::File;
 use std::hint::black_box;
 use std::io::BufReader;
 
-fn write(mut geojson: GeoJsonReader<BufReader<File>>, is_compressed: bool) -> Vec<u8> {
+fn write(config: &Config) -> Vec<u8> {
+    let input = BufReader::new(File::open("../test_fixtures/places.json").unwrap());
     let mut output = vec![];
-    let mut writer = GeomedeaWriter::new(&mut output, is_compressed).unwrap();
-    // Artificially small page size to make sure we're exercising paging code paths
-    writer.set_page_size_goal(8 * 1024);
-    geojson.process(&mut writer).unwrap();
+    let mut writer = config.writer(&mut output);
+    GeoJsonReader(input).process(&mut writer).unwrap();
     writer.finish().unwrap();
     output
 }
@@ -44,50 +45,22 @@ fn select_bbox(bytes: &[u8]) {
 }
 
 fn benchmark(c: &mut Criterion) {
-    c.bench_function("Local file select_all (compressed)", |b| {
-        b.iter_batched(
-            || {
-                let input = BufReader::new(File::open("../test_fixtures/places.json").unwrap());
-                let geojson = GeoJsonReader(input);
-                write(geojson, true)
-            },
-            |bytes| select_all(&bytes),
-            BatchSize::LargeInput,
-        );
-    });
-    c.bench_function("Local file select_all (uncompressed)", |b| {
-        b.iter_batched(
-            || {
-                let input = BufReader::new(File::open("../test_fixtures/places.json").unwrap());
-                let geojson = GeoJsonReader(input);
-                write(geojson, false)
-            },
-            |bytes| select_all(&bytes),
-            BatchSize::LargeInput,
-        );
-    });
-    c.bench_function("Local file select_bbox (compressed)", |b| {
-        b.iter_batched(
-            || {
-                let input = BufReader::new(File::open("../test_fixtures/places.json").unwrap());
-                let geojson = GeoJsonReader(input);
-                write(geojson, true)
-            },
-            |bytes| select_bbox(&bytes),
-            BatchSize::LargeInput,
-        );
-    });
-    c.bench_function("Local file select_bbox (uncompressed)", |b| {
-        b.iter_batched(
-            || {
-                let input = BufReader::new(File::open("../test_fixtures/places.json").unwrap());
-                let geojson = GeoJsonReader(input);
-                write(geojson, false)
-            },
-            |bytes| select_bbox(&bytes),
-            BatchSize::LargeInput,
-        );
-    });
+    let files: Vec<(Config, Vec<u8>)> = CONFIGS
+        .iter()
+        .map(|config| (*config, write(config)))
+        .collect();
+
+    let mut group = c.benchmark_group("Local file select_all");
+    for (config, bytes) in &files {
+        group.bench_function(config.name, |b| b.iter(|| select_all(bytes)));
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("Local file select_bbox");
+    for (config, bytes) in &files {
+        group.bench_function(config.name, |b| b.iter(|| select_bbox(bytes)));
+    }
+    group.finish();
 }
 
 criterion_group!(benches, benchmark);

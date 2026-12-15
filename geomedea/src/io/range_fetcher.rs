@@ -52,16 +52,4 @@ impl RangeFetcher {
         client.read_exact(&mut bytes).await?;
         Ok(bytes.into())
     }
-
-    /// Like `fetch`, but `range` may extend past the end of the file.
-    pub async fn fetch_up_to(&self, range: Range<u64>) -> Result<Bytes> {
-        let mut client = self.new_client();
-        client.set_range(range.clone()).await?;
-        let mut bytes = Vec::with_capacity((range.end - range.start) as usize);
-        client
-            .take(range.end - range.start)
-            .read_to_end(&mut bytes)
-            .await?;
-        Ok(bytes.into())
-    }
 }

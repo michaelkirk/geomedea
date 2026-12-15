@@ -647,9 +647,9 @@ mod tests {
         assert_relative_eq!(lnglat.lat_degrees(), -89.99999981438727, epsilon = 1e-7);
 
         if is_compressed {
-            assert_eq!(output.len(), 62582);
+            assert_eq!(output.len(), 25306);
         } else {
-            assert_eq!(output.len(), 150048);
+            assert_eq!(output.len(), 112772);
         }
     }
 
@@ -683,9 +683,9 @@ mod tests {
         assert_relative_eq!(lnglat.lat_degrees(), -89.99999981438727, epsilon = 1e-7);
 
         if is_compressed {
-            assert_eq!(output.len(), 64925);
+            assert_eq!(output.len(), 27913);
         } else {
-            assert_eq!(output.len(), 150192);
+            assert_eq!(output.len(), 113180);
         }
     }
 
@@ -724,9 +724,9 @@ mod tests {
             name
         );
         if is_compressed {
-            assert_eq!(output.len(), 80941);
+            assert_eq!(output.len(), 75729);
         } else {
-            assert_eq!(output.len(), 105127);
+            assert_eq!(output.len(), 99915);
         }
     }
 
@@ -831,7 +831,7 @@ mod tests {
         input.process_geom(&mut geomedea_writer).unwrap();
         // should this finish be in process_geom?
         geomedea_writer.finish().unwrap();
-        assert_eq!(output.len(), 501);
+        assert_eq!(output.len(), 511);
     }
 
     #[test]

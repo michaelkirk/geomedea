@@ -1,8 +1,11 @@
 ## Unreleased
 
-- Fix: HTTP reads failed when a page's zstd header arrived in pieces.
+- BREAKING: new file format (version 2). Files written by earlier versions can't be read and must be regenerated.
+  - Files start with magic bytes and a format version.
+  - The spatial index has one leaf per page rather than one per feature.
 - BREAKING: `HttpReader::select_bbox` no longer returns features in file order.
 - Fetch index nodes and pages concurrently over HTTP. See `HttpReader::set_max_concurrent_requests`.
+- Fix: HTTP reads failed when a page's zstd header arrived in pieces.
 - BREAKING: changed the internals of how Feature properties are encoded to save a little space.
   - <https://github.com/michaelkirk/geomedea/pull/7>
 - Add geomedea read support for WebAssembly.

@@ -1,85 +1,71 @@
-use crate::packed_r_tree::{Node, PackedRTree, BRANCHING_FACTOR};
-use crate::{deserialize_from, serialize_into};
-use crate::{Error, Result};
-use memmap2::MmapMut;
-use std::fs::File;
-use std::io::{BufReader, Write};
-use tempfile::tempfile;
+use crate::bounds::Bounds;
+use crate::packed_r_tree::{PackedRTree, BRANCHING_FACTOR, PAGE_OFFSET_LEN};
+use crate::{serialize_into, Result};
+use std::io::Write;
 
+#[derive(Default)]
 pub struct PackedRTreeWriter {
-    mmap: MmapMut,
-    tree: PackedRTree,
-    sorted_leaf_nodes: Vec<Node>,
-    temp_index_file: File,
-    features_added: u64,
+    sorted_leaf_nodes: Vec<Bounds>,
+    /// Where each leaf's page starts within the feature data.
+    page_offsets: Vec<u64>,
 }
 
 impl PackedRTreeWriter {
-    pub fn new(leaf_node_count: u64) -> Result<Self> {
-        let temp_index_file = tempfile()?;
-        let tree = PackedRTree::new(leaf_node_count);
-        let size = tree.index_size();
-        temp_index_file.set_len(size)?;
-
-        let mmap = unsafe { MmapMut::map_mut(&temp_index_file)? };
-
-        Ok(Self {
-            mmap,
-            tree,
-            sorted_leaf_nodes: vec![],
-            temp_index_file,
-            features_added: 0,
-        })
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    pub fn push_leaf(&mut self, leaf: Node) -> Result<()> {
-        self.features_added += 1;
+    pub fn push_leaf(&mut self, leaf: Bounds, page_offset: u64) {
+        assert!(
+            page_offset < 1 << (PAGE_OFFSET_LEN * 8),
+            "page offset must fit in {PAGE_OFFSET_LEN} bytes"
+        );
         self.sorted_leaf_nodes.push(leaf);
-        Ok(())
+        self.page_offsets.push(page_offset);
     }
 
-    pub fn write<W: Write>(mut self, mut writer: W) -> Result<()> {
-        if self.features_added != self.tree.num_leaf_nodes {
-            return Err(Error::FeatureCountMismatch {
-                expected: self.tree.num_leaf_nodes,
-                found: self.features_added,
-            });
+    /// Writes each level, root first.
+    pub fn write<W: Write>(self, mut writer: W) -> Result<()> {
+        let tree = PackedRTree::new(self.sorted_leaf_nodes.len() as u64);
+        let mut levels = vec![self.sorted_leaf_nodes];
+        while levels.last().expect("non-empty").len() > 1 {
+            let parents = levels
+                .last()
+                .expect("non-empty")
+                .chunks(BRANCHING_FACTOR as usize)
+                .map(|children| {
+                    let mut parent = Bounds::empty();
+                    for child in children {
+                        parent.extend(child);
+                    }
+                    parent
+                })
+                .collect();
+            levels.push(parents);
         }
-
-        if self.tree.num_leaf_nodes == 0 {
+        if levels[0].is_empty() {
             return Ok(());
         }
+        levels.reverse();
+        debug_assert_eq!(
+            levels
+                .iter()
+                .map(|level| level.len() as u64)
+                .collect::<Vec<_>>(),
+            tree.nodes_per_level()
+        );
 
-        // PERF: don't write this to vec
-        let mut nodes_for_this_level = self.sorted_leaf_nodes.to_vec();
-        let mut byte_ranges = self.tree.byte_ranges_by_level();
-        byte_ranges.reverse();
-        for byte_range_of_level in byte_ranges {
-            let mut writer = &mut self.mmap[byte_range_of_level.clone()];
-            for node in nodes_for_this_level {
-                serialize_into(&mut writer, &node)?;
-            }
-            nodes_for_this_level = {
-                let prev_level: &[u8] = &self.mmap[byte_range_of_level.clone()];
-                prev_level
-                    .chunks(Node::serialized_size() * BRANCHING_FACTOR as usize)
-                    .map(|children_bytes| {
-                        let mut parent = Node::empty_inner_node();
-                        for child_bytes in children_bytes.chunks(Node::serialized_size()) {
-                            let child: Node = deserialize_from(child_bytes)?;
-                            parent.bounds.extend(&child.bounds);
-                        }
-                        Ok(parent)
-                    })
-                    .collect::<Result<Vec<Node>>>()?
-            };
+        let mut output = Vec::with_capacity(tree.index_size() as usize);
+        let leaves = levels.pop().expect("non-empty");
+        for bounds in levels.iter().flatten() {
+            serialize_into(&mut output, bounds)?;
         }
-
-        self.mmap.flush()?;
-
-        // REVIEW: Do we need to ensure mmap has synced?
-        // REVIEW: vs copying from memmap?
-        std::io::copy(&mut BufReader::new(self.temp_index_file), &mut writer)?;
+        for (bounds, page_offset) in leaves.iter().zip(&self.page_offsets) {
+            serialize_into(&mut output, bounds)?;
+            output.extend(&page_offset.to_le_bytes()[..PAGE_OFFSET_LEN]);
+        }
+        debug_assert_eq!(output.len() as u64, tree.index_size());
+        writer.write_all(&output)?;
         Ok(())
     }
 }
@@ -87,13 +73,12 @@ impl PackedRTreeWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bounds::Bounds;
-    use crate::{wkt, FeatureLocation, LngLat};
+    use crate::{deserialize_from, wkt, LngLat};
 
     #[test]
     fn write_empty() {
         let mut output: Vec<u8> = vec![];
-        let tree = PackedRTreeWriter::new(0).unwrap();
+        let tree = PackedRTreeWriter::new();
         tree.write(&mut output).unwrap();
 
         let expected: Vec<u8> = vec![];
@@ -103,15 +88,9 @@ mod tests {
     #[test]
     fn write_single() {
         let mut output: Vec<u8> = vec![];
-        let mut tree = PackedRTreeWriter::new(1).unwrap();
-        tree.push_leaf(Node {
-            bounds: Bounds::from_corners(&LngLat::unscaled(1, 2), &LngLat::unscaled(3, 4)),
-            offset: FeatureLocation {
-                page_starting_offset: 60,
-                feature_offset: 8,
-            },
-        })
-        .unwrap();
+        let mut tree = PackedRTreeWriter::new();
+        let leaf = Bounds::from_corners(&LngLat::unscaled(1, 2), &LngLat::unscaled(3, 4));
+        tree.push_leaf(leaf, 0x0102);
         tree.write(&mut output).unwrap();
 
         #[rustfmt::skip]
@@ -121,10 +100,8 @@ mod tests {
             2, 0, 0, 0, //  2i32 as LE bytes
             3, 0, 0, 0, //  3i32 as LE bytes
             4, 0, 0, 0, //  4i32 as LE bytes
-
-            // FeatureLocation
-            60, 0, 0, 0, 0, 0, 0, 0, // Page offset as LE bytes
-            8, 0, 0, 0,              // Feature offset as LE bytes
+            // Page offset
+            2, 1, 0, 0, 0, 0,
         ];
 
         assert_eq!(output, expected);
@@ -133,22 +110,14 @@ mod tests {
     #[test]
     fn write_multiple_layers() {
         let mut output: Vec<u8> = vec![];
-        let mut tree = PackedRTreeWriter::new(17).unwrap();
+        let mut tree = PackedRTreeWriter::new();
 
         for offset in 0..17 {
             let bounds = Bounds::from_corners(
                 &LngLat::degrees(offset as f64, offset as f64),
                 &LngLat::degrees(offset as f64 * 2.0, offset as f64 * 2.0),
             );
-            tree.push_leaf(Node {
-                bounds,
-                // 10 features per page
-                offset: FeatureLocation {
-                    page_starting_offset: offset / 10, // fake page size
-                    feature_offset: offset as u32 % 10,
-                },
-            })
-            .unwrap();
+            tree.push_leaf(bounds, offset);
         }
 
         tree.write(&mut output).unwrap();
@@ -156,22 +125,23 @@ mod tests {
         let mut reader = output.as_slice();
 
         // root
-        let root: Node = deserialize_from(&mut reader).unwrap();
-        assert_eq!(root.bounds, wkt!(RECT(0 0,32 32)));
+        let root: Bounds = deserialize_from(&mut reader).unwrap();
+        assert_eq!(root, wkt!(RECT(0 0,32 32)));
 
         let level_1 = vec![
-            deserialize_from::<_, Node>(&mut reader).unwrap(),
-            deserialize_from::<_, Node>(&mut reader).unwrap(),
+            deserialize_from::<_, Bounds>(&mut reader).unwrap(),
+            deserialize_from::<_, Bounds>(&mut reader).unwrap(),
         ];
-        assert_eq!(level_1[0].bounds, wkt!(RECT(0 0, 30 30)));
-        assert_eq!(level_1[1].bounds, wkt!(RECT(16 16, 32 32)));
+        assert_eq!(level_1[0], wkt!(RECT(0 0, 30 30)));
+        assert_eq!(level_1[1], wkt!(RECT(16 16, 32 32)));
 
         let mut level_2 = vec![];
         for _ in 0..17 {
-            level_2.push(deserialize_from::<_, Node>(&mut reader).unwrap());
+            level_2.push(deserialize_from::<_, Bounds>(&mut reader).unwrap());
+            reader = &reader[PAGE_OFFSET_LEN..];
         }
 
-        assert_eq!(level_2[0].bounds, wkt!(RECT(0 0, 0 0)));
-        assert_eq!(level_2[16].bounds, wkt!(RECT(16 16, 32 32)));
+        assert_eq!(level_2[0], wkt!(RECT(0 0, 0 0)));
+        assert_eq!(level_2[16], wkt!(RECT(16 16, 32 32)));
     }
 }

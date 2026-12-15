@@ -1,17 +1,10 @@
-use crate::{serialized_size, Result};
+use crate::{deserialize_from, serialized_size, Error, Result};
 use bytes::Bytes;
+use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FeatureLocation {
-    /// How far into the feature data does this feature's page start?
-    pub(crate) page_starting_offset: u64,
-    /// The byte offset of this feature within its (uncompressed) page
-    pub(crate) feature_offset: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct PageHeader {
     /// The number of bytes on disk. The actual content bytes might be more or less if
     /// the page is compressed. (hopefully less!)
@@ -41,6 +34,10 @@ impl PageHeader {
         debug_assert_eq!(value, 12, "If PageHeader fields are changed, this assertion can be updated, but it *must* remain a fixed size - e.g. no dynamically sized types like a Vec");
         value as usize
     }
+    #[cfg(feature = "writer")]
+    pub fn encoded_len_with_header(&self) -> u64 {
+        Self::serialized_size() as u64 + self.encoded_page_length as u64
+    }
     pub fn encoded_page_length(&self) -> u32 {
         self.encoded_page_length
     }
@@ -51,15 +48,49 @@ impl PageHeader {
         self.decoded_page_length
     }
 
-    /// Decodes the page content stored after this header.
-    pub fn decode(&self, content: &[u8], is_compressed: bool) -> Result<Bytes> {
-        if !is_compressed {
-            return Ok(Bytes::copy_from_slice(content));
+    /// Reads the header at the start of `page`, returning it and the page's content.
+    pub fn split_page(page: Bytes) -> Result<(Self, Bytes)> {
+        let header_len = Self::serialized_size();
+        if page.len() < header_len {
+            return Err(invalid_data("page is shorter than its header"));
         }
-        let mut decoded = Vec::with_capacity(self.decoded_page_length as usize);
-        ruzstd::decoding::StreamingDecoder::new(content)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        let header: Self = deserialize_from(&page[..header_len])?;
+        let content_end = header_len + header.encoded_page_length as usize;
+        let content = page
+            .get(header_len..content_end)
+            .ok_or_else(|| invalid_data("page is shorter than its header says"))?;
+        Ok((header, page.slice_ref(content)))
+    }
+}
+
+/// How page contents are encoded.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Compression {
+    None,
+    Zstd,
+}
+
+impl Compression {
+    pub fn new(is_compressed: bool) -> Self {
+        match is_compressed {
+            true => Self::Zstd,
+            false => Self::None,
+        }
+    }
+
+    /// Decodes a page's content, as stored after its header.
+    pub fn decode_page(&self, content: Bytes, decoded_page_length: u32) -> Result<Bytes> {
+        if let Self::None = self {
+            return Ok(content);
+        }
+        let mut decoded = Vec::with_capacity(decoded_page_length as usize);
+        StreamingDecoder::new(content.as_ref())
+            .map_err(invalid_data)?
             .read_to_end(&mut decoded)?;
         Ok(decoded.into())
     }
+}
+
+pub(crate) fn invalid_data(e: impl std::fmt::Display) -> Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()).into()
 }

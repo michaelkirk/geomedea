@@ -147,27 +147,6 @@ impl PackedRTree {
         Some(children_start..min(children_start + BRANCHING_FACTOR, child_level.end))
     }
 
-    fn level_for_node_idx(&self, node_idx: u64) -> usize {
-        debug_assert!(
-            node_idx < self.node_count(),
-            "requested level for node #{node_idx} when there are only {} nodes",
-            self.node_count()
-        );
-        let levels = self.node_ranges_by_level();
-        let level_idx = levels
-            .iter()
-            .enumerate()
-            .find(|(_level, range)| range.contains(&node_idx))
-            .expect("already verified node_idx was within *some* node range")
-            .0;
-
-        debug_assert!(
-            !levels.is_empty(),
-            "already verified node_idx was within *some* node range, thus the tree is non-empty"
-        );
-        levels.len() - 1 - level_idx
-    }
-
     fn is_leaf_node(&self, node_idx: u64) -> bool {
         let levels = self.node_ranges_by_level();
         let Some(features) = levels.last() else {
@@ -249,16 +228,6 @@ mod tests {
         assert_eq!(16 + 1, PackedRTree::new(16).node_count());
         assert_eq!(256 + 16 + 1, PackedRTree::new(256).node_count());
         assert_eq!(257 + 17 + 2 + 1, PackedRTree::new(257).node_count());
-    }
-
-    #[test]
-    fn level_for_node_idx() {
-        let tree = PackedRTree::new(250);
-        assert_eq!(tree.level_for_node_idx(17), 0);
-        assert_eq!(tree.level_for_node_idx(266), 0);
-        assert_eq!(tree.level_for_node_idx(16), 1);
-        assert_eq!(tree.level_for_node_idx(1), 1);
-        assert_eq!(tree.level_for_node_idx(0), 2);
     }
 
     mod children_range {

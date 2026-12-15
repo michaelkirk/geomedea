@@ -1,5 +1,7 @@
-use crate::serialized_size;
+use crate::{serialized_size, Result};
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FeatureLocation {
@@ -47,5 +49,17 @@ impl PageHeader {
     }
     pub fn decoded_page_length(&self) -> u32 {
         self.decoded_page_length
+    }
+
+    /// Decodes the page content stored after this header.
+    pub fn decode(&self, content: &[u8], is_compressed: bool) -> Result<Bytes> {
+        if !is_compressed {
+            return Ok(Bytes::copy_from_slice(content));
+        }
+        let mut decoded = Vec::with_capacity(self.decoded_page_length as usize);
+        ruzstd::decoding::StreamingDecoder::new(content)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+            .read_to_end(&mut decoded)?;
+        Ok(decoded.into())
     }
 }

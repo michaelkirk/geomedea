@@ -1,6 +1,8 @@
 ## Unreleased
 
 - Fix: HTTP reads failed when a page's zstd header arrived in pieces.
+- BREAKING: `HttpReader::select_bbox` no longer returns features in file order.
+- Fetch index nodes and pages concurrently over HTTP. See `HttpReader::set_max_concurrent_requests`.
 - BREAKING: changed the internals of how Feature properties are encoded to save a little space.
   - <https://github.com/michaelkirk/geomedea/pull/7>
 - Add geomedea read support for WebAssembly.

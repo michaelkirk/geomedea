@@ -1,4 +1,4 @@
-## Unreleased
+## v0.3.0-beta.4 - Dec 15, 2026
 
 - BREAKING: new file format (version 2). Files written by earlier versions can't be read and must be regenerated.
   - Files start with magic bytes and a format version.

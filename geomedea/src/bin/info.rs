@@ -18,7 +18,7 @@ fn main() -> Result<()> {
     let info = reader.info();
     eprintln!("info: {info:?}");
 
-    let header_size = info.header_size()?;
+    let header_size = info.header_size();
     eprintln!("        file_size: {:?}", file_size);
     eprintln!("      header_size: {header_size}");
     eprintln!("       index_size: {}", info.index_size());

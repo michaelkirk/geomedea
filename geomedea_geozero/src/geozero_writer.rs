@@ -91,6 +91,10 @@ impl<W: Write> GeozeroWriter<W> {
         self.inner.set_page_size_goal(bytes);
     }
 
+    pub fn set_dictionary_size(&mut self, bytes: usize) {
+        self.inner.set_dictionary_size(bytes);
+    }
+
     pub fn finish(mut self) -> GeozeroResult<()> {
         if self.is_feature_processor {
             assert!(
@@ -647,9 +651,9 @@ mod tests {
         assert_relative_eq!(lnglat.lat_degrees(), -89.99999981438727, epsilon = 1e-7);
 
         if is_compressed {
-            assert_eq!(output.len(), 62578);
+            assert_eq!(output.len(), 25306);
         } else {
-            assert_eq!(output.len(), 150044);
+            assert_eq!(output.len(), 112772);
         }
     }
 
@@ -683,9 +687,9 @@ mod tests {
         assert_relative_eq!(lnglat.lat_degrees(), -89.99999981438727, epsilon = 1e-7);
 
         if is_compressed {
-            assert_eq!(output.len(), 64921);
+            assert_eq!(output.len(), 27913);
         } else {
-            assert_eq!(output.len(), 150188);
+            assert_eq!(output.len(), 113180);
         }
     }
 
@@ -724,9 +728,9 @@ mod tests {
             name
         );
         if is_compressed {
-            assert_eq!(output.len(), 80937);
+            assert_eq!(output.len(), 75729);
         } else {
-            assert_eq!(output.len(), 105123);
+            assert_eq!(output.len(), 99915);
         }
     }
 
@@ -831,7 +835,7 @@ mod tests {
         input.process_geom(&mut geomedea_writer).unwrap();
         // should this finish be in process_geom?
         geomedea_writer.finish().unwrap();
-        assert_eq!(output.len(), 497);
+        assert_eq!(output.len(), 511);
     }
 
     #[test]
@@ -1056,7 +1060,7 @@ mod tests {
                     // might be nice to map this to a Hash or something...
                     log::debug!("normalizing nested json to string");
                     let json_string = serde_json::to_string(object_value).unwrap();
-                    std::mem::swap(value, &mut serde_json::Value::String(json_string));
+                    *value = serde_json::Value::String(json_string);
                 }
                 if let serde_json::Value::Number(number_value) = value {
                     normalize_number(number_value);

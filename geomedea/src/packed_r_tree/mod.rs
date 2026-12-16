@@ -8,8 +8,7 @@ use std::cell::OnceCell;
 #[cfg(feature = "writer")]
 pub use writer::PackedRTreeWriter;
 
-use crate::{Bounds, FeatureLocation};
-use serde::{Deserialize, Serialize};
+use crate::{deserialize_from, Bounds, Result};
 use std::cmp::min;
 use std::fmt::Debug;
 use std::ops::Range;
@@ -17,42 +16,11 @@ use std::ops::Range;
 // TODO: make configurable and store in PackedRTree
 const BRANCHING_FACTOR: u64 = 16;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Node {
-    bounds: Bounds,
-    offset: FeatureLocation,
-}
+/// Each node stores its bounds as four i32 coordinates.
+const BOUNDS_LEN: usize = 16;
 
-impl Node {
-    #[cfg(feature = "writer")]
-    pub(crate) fn leaf_node(bounds: Bounds, offset: FeatureLocation) -> Self {
-        Self { bounds, offset }
-    }
-
-    pub fn serialized_size() -> usize {
-        let node_size = 28;
-        #[cfg(debug_assertions)]
-        {
-            let computed_node_size =
-                crate::serialized_size(&Self::empty_inner_node()).unwrap() as usize;
-            assert_eq!(computed_node_size, node_size);
-        }
-        node_size
-    }
-
-    pub(crate) fn empty_inner_node() -> Self {
-        // TODO: `offset` is unused for inner nodes, should we get rid of it?
-        // We can infer based on position wether something is an inner vs outter
-        // node, but it might not be worth much... might be worth a few percent.
-        Self {
-            bounds: Bounds::empty(),
-            offset: FeatureLocation {
-                page_starting_offset: 0,
-                feature_offset: 0,
-            },
-        }
-    }
-}
+/// Each leaf stores where its page starts within the feature data, as a little-endian u48.
+const PAGE_OFFSET_LEN: usize = 6;
 
 #[derive(Debug, Clone)]
 pub struct PackedRTree {
@@ -69,7 +37,30 @@ impl PackedRTree {
     }
 
     pub fn index_size(&self) -> u64 {
-        self.node_count() * Node::serialized_size() as u64
+        self.node_byte_offset(self.node_count())
+    }
+
+    /// Where `node_idx` starts within the index. Leaves are larger than inner nodes.
+    fn node_byte_offset(&self, node_idx: u64) -> u64 {
+        let leaves_start = self.leaves().start;
+        if node_idx <= leaves_start {
+            return node_idx * BOUNDS_LEN as u64;
+        }
+        leaves_start * BOUNDS_LEN as u64
+            + (node_idx - leaves_start) * (BOUNDS_LEN + PAGE_OFFSET_LEN) as u64
+    }
+
+    /// The bytes of `nodes`, which must all be on one level.
+    pub fn byte_range(&self, nodes: Range<u64>) -> Range<u64> {
+        self.node_byte_offset(nodes.start)..self.node_byte_offset(nodes.end)
+    }
+
+    fn leaves(&self) -> Range<u64> {
+        self.node_ranges_by_level().last().cloned().unwrap_or(0..0)
+    }
+
+    pub fn is_leaf(&self, node_idx: u64) -> bool {
+        self.leaves().contains(&node_idx)
     }
 
     fn nodes_per_level(&self) -> Vec<u64> {
@@ -94,16 +85,36 @@ impl PackedRTree {
         levels
     }
 
+    /// The size of `node_idx` and every other node on its level.
+    pub fn node_size(&self, node_idx: u64) -> usize {
+        if self.is_leaf(node_idx) {
+            BOUNDS_LEN + PAGE_OFFSET_LEN
+        } else {
+            BOUNDS_LEN
+        }
+    }
+
+    pub fn bounds(node_bytes: &[u8]) -> Result<Bounds> {
+        deserialize_from(&node_bytes[..BOUNDS_LEN])
+    }
+
+    /// Where a leaf's page starts within the feature data.
+    pub fn page_offset(leaf_bytes: &[u8]) -> u64 {
+        let mut offset = [0u8; 8];
+        offset[..PAGE_OFFSET_LEN].copy_from_slice(&leaf_bytes[BOUNDS_LEN..]);
+        u64::from_le_bytes(offset)
+    }
+
     pub fn node_count(&self) -> u64 {
         self.nodes_per_level().iter().sum()
     }
 
     pub fn byte_ranges_by_level(&self) -> Vec<Range<usize>> {
-        let node_size = Node::serialized_size();
         self.node_ranges_by_level()
             .iter()
-            .map(|node_range| {
-                (node_size * node_range.start as usize)..(node_size * node_range.end as usize)
+            .map(|nodes| {
+                let bytes = self.byte_range(nodes.clone());
+                bytes.start as usize..bytes.end as usize
             })
             .collect::<Vec<_>>()
     }
@@ -146,119 +157,73 @@ impl PackedRTree {
 
         Some(children_start..min(children_start + BRANCHING_FACTOR, child_level.end))
     }
-
-    fn level_for_node_idx(&self, node_idx: u64) -> usize {
-        debug_assert!(
-            node_idx < self.node_count(),
-            "requested level for node #{node_idx} when there are only {} nodes",
-            self.node_count()
-        );
-        let levels = self.node_ranges_by_level();
-        let level_idx = levels
-            .iter()
-            .enumerate()
-            .find(|(_level, range)| range.contains(&node_idx))
-            .expect("already verified node_idx was within *some* node range")
-            .0;
-
-        debug_assert!(
-            !levels.is_empty(),
-            "already verified node_idx was within *some* node range, thus the tree is non-empty"
-        );
-        levels.len() - 1 - level_idx
-    }
-
-    fn is_leaf_node(&self, node_idx: u64) -> bool {
-        let levels = self.node_ranges_by_level();
-        let Some(features) = levels.last() else {
-            debug_assert!(false, "Doesnt make sense to ask about an empty tree");
-            return false;
-        };
-
-        node_idx >= features.start
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn tree(num_leaf_nodes: u64) -> PackedRTree {
+        PackedRTree::new(num_leaf_nodes)
+    }
+
     #[test]
-    fn is_leaf_node() {
-        let tree = PackedRTree::new(257);
-        assert!(!tree.is_leaf_node(0));
-        assert!(!tree.is_leaf_node(3));
-        assert!(!tree.is_leaf_node(19));
-        assert!(tree.is_leaf_node(20));
-        assert!(tree.is_leaf_node(277));
+    fn is_leaf() {
+        let tree = tree(257);
+        assert!(!tree.is_leaf(0));
+        assert!(!tree.is_leaf(19));
+        assert!(tree.is_leaf(20));
+        assert!(tree.is_leaf(276));
+        assert!(!tree.is_leaf(277));
     }
 
     #[test]
     fn nodes_per_level() {
-        assert_eq!(Vec::<u64>::new(), PackedRTree::new(0).nodes_per_level());
-        assert_eq!(vec![1], PackedRTree::new(1).nodes_per_level());
-        assert_eq!(vec![1, 2], PackedRTree::new(2).nodes_per_level());
-        assert_eq!(vec![1, 4], PackedRTree::new(4).nodes_per_level());
-        assert_eq!(vec![1, 15], PackedRTree::new(15).nodes_per_level());
-        assert_eq!(vec![1, 16], PackedRTree::new(16).nodes_per_level());
-        assert_eq!(vec![1, 2, 17], PackedRTree::new(17).nodes_per_level());
-        assert_eq!(vec![1, 2, 32], PackedRTree::new(32).nodes_per_level());
-        assert_eq!(vec![1, 3, 33], PackedRTree::new(33).nodes_per_level());
-        assert_eq!(vec![1, 16, 255], PackedRTree::new(255).nodes_per_level());
-        assert_eq!(vec![1, 16, 256], PackedRTree::new(256).nodes_per_level());
-        assert_eq!(vec![1, 2, 17, 257], PackedRTree::new(257).nodes_per_level());
+        assert_eq!(Vec::<u64>::new(), tree(0).nodes_per_level());
+        assert_eq!(vec![1], tree(1).nodes_per_level());
+        assert_eq!(vec![1, 2], tree(2).nodes_per_level());
+        assert_eq!(vec![1, 4], tree(4).nodes_per_level());
+        assert_eq!(vec![1, 15], tree(15).nodes_per_level());
+        assert_eq!(vec![1, 16], tree(16).nodes_per_level());
+        assert_eq!(vec![1, 2, 17], tree(17).nodes_per_level());
+        assert_eq!(vec![1, 2, 32], tree(32).nodes_per_level());
+        assert_eq!(vec![1, 3, 33], tree(33).nodes_per_level());
+        assert_eq!(vec![1, 16, 255], tree(255).nodes_per_level());
+        assert_eq!(vec![1, 16, 256], tree(256).nodes_per_level());
+        assert_eq!(vec![1, 2, 17, 257], tree(257).nodes_per_level());
     }
 
     #[test]
     fn byte_ranges_by_level() {
-        assert_eq!(vec![(0..28)], PackedRTree::new(1).byte_ranges_by_level());
-        assert_eq!(
-            vec![(0..28), (28..112)],
-            PackedRTree::new(3).byte_ranges_by_level()
-        );
+        assert_eq!(vec![(0..22)], tree(1).byte_ranges_by_level());
+        assert_eq!(vec![(0..16), (16..82)], tree(3).byte_ranges_by_level());
     }
     #[test]
     fn node_ranges_by_level() {
-        assert_eq!(vec![(0..1)], PackedRTree::new(1).node_ranges_by_level());
-        assert_eq!(
-            vec![(0..1), (1..3)],
-            PackedRTree::new(2).node_ranges_by_level()
-        );
-        assert_eq!(
-            vec![(0..1), (1..17)],
-            PackedRTree::new(16).node_ranges_by_level()
-        );
+        assert_eq!(vec![(0..1)], tree(1).node_ranges_by_level());
+        assert_eq!(vec![(0..1), (1..3)], tree(2).node_ranges_by_level());
+        assert_eq!(vec![(0..1), (1..17)], tree(16).node_ranges_by_level());
         assert_eq!(
             vec![(0..1), (1..3), (3..20)],
-            PackedRTree::new(17).node_ranges_by_level()
+            tree(17).node_ranges_by_level()
         );
         assert_eq!(
             vec![(0..1), (1..17), (17..273)],
-            PackedRTree::new(256).node_ranges_by_level()
+            tree(256).node_ranges_by_level()
         );
         assert_eq!(
             vec![(0..1), (1..3), (3..20), (20..277)],
-            PackedRTree::new(257).node_ranges_by_level()
+            tree(257).node_ranges_by_level()
         );
     }
 
     #[test]
     fn node_count() {
-        assert_eq!(1, PackedRTree::new(1).node_count());
-        assert_eq!(2 + 1, PackedRTree::new(2).node_count());
-        assert_eq!(16 + 1, PackedRTree::new(16).node_count());
-        assert_eq!(256 + 16 + 1, PackedRTree::new(256).node_count());
-        assert_eq!(257 + 17 + 2 + 1, PackedRTree::new(257).node_count());
-    }
-
-    #[test]
-    fn level_for_node_idx() {
-        let tree = PackedRTree::new(250);
-        assert_eq!(tree.level_for_node_idx(17), 0);
-        assert_eq!(tree.level_for_node_idx(266), 0);
-        assert_eq!(tree.level_for_node_idx(16), 1);
-        assert_eq!(tree.level_for_node_idx(1), 1);
-        assert_eq!(tree.level_for_node_idx(0), 2);
+        assert_eq!(1, tree(1).node_count());
+        assert_eq!(2 + 1, tree(2).node_count());
+        assert_eq!(16 + 1, tree(16).node_count());
+        assert_eq!(256 + 16 + 1, tree(256).node_count());
+        assert_eq!(257 + 17 + 2 + 1, tree(257).node_count());
     }
 
     mod children_range {
@@ -266,47 +231,28 @@ mod tests {
 
         #[test]
         fn empty() {
-            assert_eq!(None, PackedRTree::new(0).children_range(0));
-            assert_eq!(None, PackedRTree::new(0).children_range(5));
+            assert_eq!(None, tree(0).children_range(0));
+            assert_eq!(None, tree(0).children_range(5));
         }
 
         #[test]
         fn single_node() {
-            assert_eq!(None, PackedRTree::new(1).children_range(0));
+            assert_eq!(None, tree(1).children_range(0));
         }
 
         #[test]
         fn two_levels() {
-            assert_eq!(Some(1..3), PackedRTree::new(2).children_range(0));
-            assert_eq!(Some(1..4), PackedRTree::new(3).children_range(0));
-            assert_eq!(None, PackedRTree::new(3).children_range(2));
-            assert_eq!(None, PackedRTree::new(3).children_range(5));
+            assert_eq!(Some(1..3), tree(2).children_range(0));
+            assert_eq!(Some(1..4), tree(3).children_range(0));
+            assert_eq!(None, tree(3).children_range(2));
+            assert_eq!(None, tree(3).children_range(5));
         }
 
         #[test]
         fn three_levels() {
-            assert_eq!(Some(1..3), PackedRTree::new(17).children_range(0));
-            assert_eq!(Some(3..19), PackedRTree::new(17).children_range(1));
-            assert_eq!(Some(19..20), PackedRTree::new(17).children_range(2));
+            assert_eq!(Some(1..3), tree(17).children_range(0));
+            assert_eq!(Some(3..19), tree(17).children_range(1));
+            assert_eq!(Some(19..20), tree(17).children_range(2));
         }
     }
 }
-
-/*
-use crate::Bounds;
-
-struct Node {
-    bounds: Bounds,
-    page: u64,
-}
-
-struct PackedRTree {
-    branching_factor: usize,
-    nodes: Vec<Node>,
-}
-
-/// Allocate space for tree
-/// Insert leaves in order, compute parent bbox's after everything is inserted?
-///
-impl PackedRTree {}
- */

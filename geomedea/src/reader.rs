@@ -1,9 +1,7 @@
+use crate::geometry::Bounded;
 use crate::io::CountingReader;
-use crate::packed_r_tree::{PackedRTree, PackedRTreeReader};
-use crate::{
-    deserialize_from, serialized_size, Bounds, Error, Feature, FeatureLocation, Header, PageHeader,
-    Result,
-};
+use crate::packed_r_tree::PackedRTreeReader;
+use crate::{deserialize_from, Bounds, Compression, Error, Feature, Header, PageHeader, Result};
 use ruzstd::{decoding::FrameDecoder, decoding::StreamingDecoder as ZstdDecoder};
 use std::io::{Read, Take};
 use std::marker::PhantomData;
@@ -13,7 +11,7 @@ struct PageReader<'r, R: Read + 'r> {
     // But it's tricky... when we advance pages we need to move the Reader out of the CurrentPage
     // Maybe there's a way we can mutate CurrentPage instead of moving things out of it.
     current_page: Option<CurrentPage<'r, R>>,
-    is_compressed: bool,
+    compression: Compression,
 }
 
 struct CurrentPage<'r, R: Read> {
@@ -22,14 +20,14 @@ struct CurrentPage<'r, R: Read> {
 }
 
 impl<'r, R: Read + 'r> PageReader<'r, R> {
-    fn new(reader: R, is_compressed: bool) -> Result<Self> {
+    fn new(reader: R, compression: Compression) -> Result<Self> {
         let mut reader = CountingReader::new(reader, "PageReader");
 
         // PERF: This might be a waste for bbox queries which might not even use the first page
         let header: PageHeader = deserialize_from(&mut reader)?;
         let page_decoder = new_page_decoder(
             reader.take(header.encoded_page_length() as u64),
-            is_compressed,
+            &compression,
             header.decoded_page_length(),
         )?;
 
@@ -40,135 +38,119 @@ impl<'r, R: Read + 'r> PageReader<'r, R> {
 
         Ok(Self {
             current_page,
-            is_compressed,
+            compression,
         })
     }
 
     fn ff_past_any_header(&mut self) -> Result<()> {
-        let CurrentPage {
-            page_decoder,
-            page_starting_offset,
-        } = self
+        let current_page = self
             .current_page
             .take()
             .expect("current_page is always replaced");
-
-        if page_decoder.was_read_to_end() {
-            let mut reader = page_decoder.into_inner();
-            let page_starting_offset = reader.total_bytes_read();
-            let header: PageHeader = deserialize_from(&mut reader)?;
-            debug!("opening new page: {header:?}");
-            let page_decoder = new_page_decoder(
-                reader.take(header.encoded_page_length() as u64),
-                self.is_compressed,
-                header.decoded_page_length(),
-            )?;
-            self.current_page = Some(CurrentPage {
-                page_decoder,
-                page_starting_offset,
-            });
-        } else {
-            self.current_page = Some(CurrentPage {
-                page_decoder,
-                page_starting_offset,
-            });
+        if !current_page.page_decoder.was_read_to_end() {
+            self.current_page = Some(current_page);
+            return Ok(());
         }
-        Ok(())
-    }
-
-    fn ff_to_location(&mut self, location: FeatureLocation) -> Result<()> {
-        // First get to the right page.
-        let (mut page_decoder, page_starting_offset) = match self
-            .current_page
-            .take()
-            .expect("current_page is always replaced")
-        {
-            CurrentPage {
-                page_decoder,
-                page_starting_offset,
-            } if page_starting_offset == location.page_starting_offset => {
-                trace!("We've already started reading into the correct page.");
-                (page_decoder, page_starting_offset)
-            }
-            CurrentPage {
-                page_decoder,
-                page_starting_offset,
-            } => {
-                debug!(
-                    "We're currently reading an earlier page, and need to fast forward to the proper page."
-                );
-                assert!(
-                    location.page_starting_offset > page_starting_offset,
-                    "Trying to fast forward to page {location:?} from current page with starting offset {page_starting_offset}"
-                );
-                let reader = page_decoder.into_inner();
-                assert!(
-                    location.page_starting_offset >= reader.total_bytes_read(),
-                    "Trying to rewind to {} from {}",
-                    location.page_starting_offset,
-                    reader.total_bytes_read()
-                );
-                let distance = location.page_starting_offset - reader.total_bytes_read();
-                let mut reader = {
-                    let mut ff = reader.take(distance);
-                    std::io::copy(&mut ff, &mut std::io::sink())?;
-                    ff.into_inner()
-                };
-                let header: PageHeader = deserialize_from(&mut reader)?;
-                let page_decoder = new_page_decoder(
-                    reader.take(header.encoded_page_length() as u64),
-                    self.is_compressed,
-                    header.decoded_page_length(),
-                )?;
-                (page_decoder, location.page_starting_offset)
-            }
-        };
-
-        page_decoder.ff_to_feature_offset(location.feature_offset)?;
-
+        let mut reader = current_page.page_decoder.into_inner();
+        let page_starting_offset = reader.total_bytes_read();
+        let header: PageHeader = deserialize_from(&mut reader)?;
+        debug!("opening new page: {header:?}");
+        let page_decoder = new_page_decoder(
+            reader.take(header.encoded_page_length() as u64),
+            &self.compression,
+            header.decoded_page_length(),
+        )?;
         self.current_page = Some(CurrentPage {
             page_decoder,
             page_starting_offset,
         });
         Ok(())
+    }
+
+    /// Positions the reader at the first feature of the page starting at `page_starting_offset`.
+    fn ff_to_page(&mut self, page_starting_offset: u64) -> Result<()> {
+        let current_page = self
+            .current_page
+            .take()
+            .expect("current_page is always replaced");
+        if current_page.page_starting_offset == page_starting_offset {
+            trace!("We've already started reading into the correct page.");
+            self.current_page = Some(current_page);
+            return Ok(());
+        }
+        assert!(
+            page_starting_offset > current_page.page_starting_offset,
+            "Trying to rewind to page {page_starting_offset} from page {}",
+            current_page.page_starting_offset
+        );
+        let reader = current_page.page_decoder.into_inner();
+        let distance = page_starting_offset
+            .checked_sub(reader.total_bytes_read())
+            .ok_or_else(|| crate::format::invalid_data("pages overlap"))?;
+        let mut reader = {
+            let mut ff = reader.take(distance);
+            std::io::copy(&mut ff, &mut std::io::sink())?;
+            ff.into_inner()
+        };
+        let header: PageHeader = deserialize_from(&mut reader)?;
+        let page_decoder = new_page_decoder(
+            reader.take(header.encoded_page_length() as u64),
+            &self.compression,
+            header.decoded_page_length(),
+        )?;
+        self.current_page = Some(CurrentPage {
+            page_decoder,
+            page_starting_offset,
+        });
+        Ok(())
+    }
+
+    fn is_page_done(&self) -> bool {
+        self.current_page
+            .as_ref()
+            .expect("current_page is always replaced")
+            .page_decoder
+            .was_read_to_end()
+    }
+}
+
+impl<'r, R: Read + 'r> PageReader<'r, R> {
+    fn read_feature(&mut self) -> Result<Feature> {
+        let _feature_len: u64 = deserialize_from(&mut *self)?;
+        let feature = deserialize_from(&mut *self)?;
+        debug!("read feature: {feature:?}");
+        Ok(feature)
     }
 }
 
 impl<'r, R: Read + 'r> Read for PageReader<'r, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let CurrentPage {
-            mut page_decoder,
-            page_starting_offset,
-        } = self
+        let current_page = self
             .current_page
-            .take()
+            .as_mut()
             .expect("current_page is always replaced");
-
-        let read_size = Read::read(&mut page_decoder, buf)?;
-
-        self.current_page = Some(CurrentPage {
-            page_decoder,
-            page_starting_offset,
-        });
+        let read_size = Read::read(&mut current_page.page_decoder, buf)?;
 
         Ok(read_size)
     }
 }
 
 trait PageDecoder<'r, R: Read + 'r>: Read + 'r {
-    fn ff_to_feature_offset(&mut self, offset_within_page: u32) -> Result<()>;
     fn was_read_to_end(&self) -> bool;
     fn into_inner(self: Box<Self>) -> CountingReader<R>;
 }
 
 struct ZstdPageDecoder<R: Read> {
     zstd_decoder: Take<ZstdDecoder<Take<CountingReader<R>>, FrameDecoder>>,
-    decoded_page_length: u32,
 }
 
 impl<R: Read> ZstdPageDecoder<R> {
-    fn new(read: Take<CountingReader<R>>, decoded_page_length: u32) -> Result<Self> {
-        let zstd_decoder = ZstdDecoder::new(read)
+    fn new(
+        read: Take<CountingReader<R>>,
+        decoded_page_length: u32,
+        frame_decoder: FrameDecoder,
+    ) -> Result<Self> {
+        let zstd_decoder = ZstdDecoder::new_with_decoder(read, frame_decoder)
             .map_err(|e| {
                 Error::IO(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -176,35 +158,11 @@ impl<R: Read> ZstdPageDecoder<R> {
                 ))
             })?
             .take(decoded_page_length as u64);
-        Ok(Self {
-            zstd_decoder,
-            decoded_page_length,
-        })
-    }
-    fn offset_within_decoded_page_content(&self) -> u32 {
-        self.decoded_page_length - self.zstd_decoder.limit() as u32
+        Ok(Self { zstd_decoder })
     }
 }
 
 impl<'r, R: Read + 'r> PageDecoder<'r, R> for ZstdPageDecoder<R> {
-    fn ff_to_feature_offset(&mut self, offset_within_page: u32) -> Result<()> {
-        assert!(
-            self.offset_within_decoded_page_content() <= offset_within_page,
-            "Trying to rewind to {offset_within_page:?} which is before current offset: {}",
-            self.offset_within_decoded_page_content()
-        );
-        let distance = offset_within_page - self.offset_within_decoded_page_content();
-        let amount_copied = std::io::copy(&mut self.take(distance as u64), &mut std::io::sink())?;
-        // TODO: handle error gracefully
-        assert_eq!(amount_copied, distance as u64);
-        debug!("skipped {distance} bytes to next feature at {offset_within_page}");
-        assert_eq!(
-            self.offset_within_decoded_page_content(),
-            offset_within_page
-        );
-        Ok(())
-    }
-
     fn was_read_to_end(&self) -> bool {
         self.zstd_decoder.limit() == 0
     }
@@ -215,7 +173,7 @@ impl<'r, R: Read + 'r> PageDecoder<'r, R> for ZstdPageDecoder<R> {
     }
 }
 
-impl<'r, R: Read + 'r> Read for ZstdPageDecoder<R> {
+impl<R: Read> Read for ZstdPageDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         Read::read(&mut self.zstd_decoder, buf)
     }
@@ -223,42 +181,21 @@ impl<'r, R: Read + 'r> Read for ZstdPageDecoder<R> {
 
 struct UncompressedPageDecoder<R: Read> {
     inner: Take<CountingReader<R>>,
-    current_feature_offset: u32,
 }
 
 impl<R: Read> UncompressedPageDecoder<R> {
-    fn new(read: Take<CountingReader<R>>) -> Self {
-        Self {
-            inner: read,
-            current_feature_offset: 0,
-        }
+    fn new(inner: Take<CountingReader<R>>) -> Self {
+        Self { inner }
     }
 }
 
 impl<R: Read> Read for UncompressedPageDecoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let distance = Read::read(&mut self.inner, buf)?;
-        self.current_feature_offset += distance as u32;
-        Ok(distance)
+        Read::read(&mut self.inner, buf)
     }
 }
 
 impl<'r, R: Read + 'r> PageDecoder<'r, R> for UncompressedPageDecoder<R> {
-    fn ff_to_feature_offset(&mut self, offset_within_page: u32) -> Result<()> {
-        assert!(
-            self.current_feature_offset <= offset_within_page,
-            "Requested {offset_within_page:?} which is before current offset: {}",
-            self.current_feature_offset
-        );
-        let distance = offset_within_page - self.current_feature_offset;
-        let amount_copied = std::io::copy(&mut self.take(distance as u64), &mut std::io::sink())?;
-        // TODO: handle error gracefully
-        assert_eq!(amount_copied, distance as u64);
-        debug!("skipped {distance} bytes to next feature at {offset_within_page}");
-        assert_eq!(self.current_feature_offset, offset_within_page);
-        Ok(())
-    }
-
     fn was_read_to_end(&self) -> bool {
         self.inner.limit() == 0
     }
@@ -284,19 +221,30 @@ impl FileInfo {
     pub fn index_size(&self) -> u64 {
         self.index_size
     }
-    pub fn header_size(&self) -> Result<u64> {
-        serialized_size(&self.header)
+    pub fn header_size(&self) -> u64 {
+        Header::encoded_len()
+    }
+    /// Where the pages begin.
+    pub fn feature_data_offset(&self) -> u64 {
+        self.header.feature_data_offset()
     }
 }
 
 impl<'r, R: Read + 'r> Reader<'r, R> {
     pub fn new(mut reader: R) -> Result<Self> {
-        let header: Header = deserialize_from(&mut reader)?;
+        let header = Header::read_from(&mut reader)?;
         Ok(Self {
             inner: reader,
             header,
             _marker: &PhantomData,
         })
+    }
+
+    /// Reads the dictionary, which follows the index.
+    fn read_compression(header: &Header, reader: &mut R) -> Result<Compression> {
+        let mut dictionary = vec![0; header.dictionary_len() as usize];
+        reader.read_exact(&mut dictionary)?;
+        Compression::new(header.is_compressed, dictionary)
     }
 
     pub fn header(&self) -> &Header {
@@ -306,99 +254,118 @@ impl<'r, R: Read + 'r> Reader<'r, R> {
     pub fn info(&self) -> FileInfo {
         FileInfo {
             header: self.header.clone(),
-            index_size: PackedRTree::new(self.header.feature_count).index_size(),
+            index_size: self.header.index().index_size(),
         }
     }
 
     pub fn select_all(self) -> Result<FeatureIter<'r, R>> {
-        let reader = {
-            let index_size = PackedRTree::new(self.header.feature_count).index_size();
+        let mut reader = {
+            let index_size = self.header.index().index_size();
             let mut index_reader = self.inner.take(index_size);
             std::io::copy(&mut index_reader, &mut std::io::sink())?;
             index_reader.into_inner()
         };
-        let page_reader = PageReader::new(reader, self.header.is_compressed)?;
+        let compression = Self::read_compression(&self.header, &mut reader)?;
+        let page_reader = PageReader::new(reader, compression)?;
         Ok(FeatureIter {
-            selection: Selection::All,
+            selection: Selection::All {
+                features_left: self.header.feature_count,
+            },
             page_reader,
-            features_left: self.header.feature_count,
         })
     }
 
     pub fn select_bbox(self, bounds: &Bounds) -> Result<FeatureIter<'r, R>> {
-        let (items, reader) = {
-            let index_size = PackedRTree::new(self.header.feature_count).index_size();
-            let mut index_reader = self.inner.take(index_size);
-            let rtree_reader = PackedRTreeReader::new(self.header.feature_count, &mut index_reader);
+        let (page_offsets, mut reader) = {
+            let index = self.header.index();
+            let mut index_reader = self.inner.take(index.index_size());
+            let rtree_reader = PackedRTreeReader::new(index, &mut index_reader);
             debug!("select_bbox with bounds: {bounds:?}");
-            let items = rtree_reader.select_bbox(bounds)?;
-            debug!("items: {items:?}");
+            let page_offsets = rtree_reader.select_bbox(bounds)?;
+            debug!("page offsets: {page_offsets:?}");
             // Skip past any remaining index bytes
             std::io::copy(&mut index_reader, &mut std::io::sink())?;
-            (items, index_reader.into_inner())
+            (page_offsets, index_reader.into_inner())
         };
-        let page_reader = PageReader::new(reader, self.header.is_compressed)?;
+        let compression = Self::read_compression(&self.header, &mut reader)?;
+        let page_reader = PageReader::new(reader, compression)?;
         Ok(FeatureIter {
-            selection: Selection::Bbox(Box::new(items.into_iter())),
+            selection: Selection::Bbox {
+                page_offsets: page_offsets.into_iter(),
+                is_in_selected_page: false,
+                bounds: bounds.clone(),
+            },
             page_reader,
-            features_left: self.header.feature_count,
         })
     }
 }
 
 fn new_page_decoder<'r, R: Read + 'r>(
     inner: Take<CountingReader<R>>,
-    is_compressed: bool,
+    compression: &Compression,
     decoded_page_length: u32,
 ) -> Result<Box<dyn PageDecoder<'r, R>>> {
-    let page_decoder: Box<dyn PageDecoder<'r, R>> = if is_compressed {
-        if decoded_page_length == 0 {
-            // else we error when trying to read the header from an empty reader.
-            // zstd does not require this workaround - is this a bug in ruzstd?
+    let page_decoder: Box<dyn PageDecoder<'r, R>> = match compression {
+        Compression::None => Box::new(UncompressedPageDecoder::new(inner)),
+        // else we error when trying to read the header from an empty reader.
+        // zstd does not require this workaround - is this a bug in ruzstd?
+        Compression::Zstd | Compression::ZstdWithDictionary(_) if decoded_page_length == 0 => {
             Box::new(UncompressedPageDecoder::new(inner))
-        } else {
-            Box::new(ZstdPageDecoder::<R>::new(inner, decoded_page_length)?)
         }
-    } else {
-        Box::new(UncompressedPageDecoder::new(inner))
+        Compression::Zstd | Compression::ZstdWithDictionary(_) => Box::new(
+            ZstdPageDecoder::<R>::new(inner, decoded_page_length, compression.frame_decoder())?,
+        ),
     };
     Ok(page_decoder)
 }
 
 enum Selection {
-    All,
-    Bbox(Box<dyn Iterator<Item = FeatureLocation>>),
+    All {
+        features_left: u64,
+    },
+    Bbox {
+        /// Pages whose bounds intersect `bounds`, so whose features might.
+        page_offsets: std::vec::IntoIter<u64>,
+        is_in_selected_page: bool,
+        bounds: Bounds,
+    },
 }
 
 // TODO: can we remove this lifetime?
 pub struct FeatureIter<'r, R: Read> {
     page_reader: PageReader<'r, R>,
     selection: Selection,
-    features_left: u64,
 }
 
 impl<R: Read> FeatureIter<'_, R> {
     pub fn try_next(&mut self) -> Result<Option<Feature>> {
-        if self.features_left == 0 {
-            return Ok(None);
-        }
-        self.features_left -= 1;
         match &mut self.selection {
-            Selection::All => {
-                self.page_reader.ff_past_any_header()?;
-            }
-            Selection::Bbox(locations) => {
-                let Some(next) = locations.next() else {
+            Selection::All { features_left } => {
+                if *features_left == 0 {
                     return Ok(None);
-                };
-                self.page_reader.ff_to_location(next)?;
+                }
+                *features_left -= 1;
+                self.page_reader.ff_past_any_header()?;
+                self.page_reader.read_feature().map(Some)
             }
+            Selection::Bbox {
+                page_offsets,
+                is_in_selected_page,
+                bounds,
+            } => loop {
+                if !*is_in_selected_page || self.page_reader.is_page_done() {
+                    let Some(page_offset) = page_offsets.next() else {
+                        return Ok(None);
+                    };
+                    self.page_reader.ff_to_page(page_offset)?;
+                    *is_in_selected_page = true;
+                }
+                let feature = self.page_reader.read_feature()?;
+                if feature.geometry().bounds().intersects(bounds) {
+                    return Ok(Some(feature));
+                }
+            },
         }
-        let _feature_size: u64 = deserialize_from(&mut self.page_reader)?;
-        // dbg!(_feature_size);
-        let feature = deserialize_from(&mut self.page_reader)?;
-        debug!("read feature: {feature:?}");
-        Ok(Some(feature))
     }
 }
 
@@ -406,6 +373,7 @@ impl<R: Read> FeatureIter<'_, R> {
 #[cfg(feature = "writer")]
 mod tests {
     use super::*;
+    use crate::geometry::Bounded;
     use crate::{ensure_logging, test_data, wkt, Geometry};
 
     #[test]
@@ -495,5 +463,51 @@ mod tests {
             &wkt!(POINT(1 1)).into()
         );
         assert!(features.try_next().unwrap().is_none());
+    }
+
+    #[test]
+    fn dictionary() {
+        let bytes = test_data::small_pages_with_dictionary(1000);
+        let reader = Reader::new(bytes.as_slice()).unwrap();
+        assert!(reader.header().dictionary_len() > 0);
+        assert!(reader.header().page_count > 1);
+
+        let mut features = reader.select_all().unwrap();
+        let mut count = 0;
+        while let Some(feature) = features.try_next().unwrap() {
+            assert!(feature.property("name").is_some());
+            count += 1;
+        }
+        assert_eq!(count, 1000);
+
+        let reader = Reader::new(bytes.as_slice()).unwrap();
+        let bounds = wkt!(RECT(100 100,199 199));
+        let mut features = reader.select_bbox(&bounds).unwrap();
+        let mut count = 0;
+        while let Some(feature) = features.try_next().unwrap() {
+            assert!(bounds.intersects(&feature.geometry().bounds()));
+            count += 1;
+        }
+        assert_eq!(count, 100);
+    }
+
+    #[test]
+    fn bbox_matches_brute_force() {
+        let features = test_data::grid_features();
+        let bytes = test_data::write_with_index(&features);
+        for bounds in test_data::grid_queries() {
+            let reader = Reader::new(bytes.as_slice()).unwrap();
+            let mut results = reader.select_bbox(&bounds).unwrap();
+            let mut names = vec![];
+            while let Some(feature) = results.try_next().unwrap() {
+                names.push(test_data::feature_name(&feature));
+            }
+            names.sort();
+            assert_eq!(
+                names,
+                test_data::expected_names(&features, &bounds),
+                "{bounds:?}"
+            );
+        }
     }
 }

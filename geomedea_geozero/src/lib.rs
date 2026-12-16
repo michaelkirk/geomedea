@@ -13,7 +13,7 @@ pub use geozero;
 
 pub fn geomedea_to_geozero_column_value(
     property_value: &geomedea::PropertyValue,
-) -> geozero::ColumnValue {
+) -> geozero::ColumnValue<'_> {
     match property_value {
         geomedea::PropertyValue::Bool(value) => geozero::ColumnValue::Bool(*value),
         geomedea::PropertyValue::Int8(value) => geozero::ColumnValue::Byte(*value),

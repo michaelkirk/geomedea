@@ -4,7 +4,7 @@ use std::io::Read;
 use std::ops::Range;
 
 use crate::io::CountingReader;
-use crate::packed_r_tree::{Node, PackedRTree};
+use crate::packed_r_tree::PackedRTree;
 use crate::{deserialize_from, Feature, Header, PageHeader, Result};
 
 struct CountingDeserializer<'a> {
@@ -26,18 +26,14 @@ impl<'a> CountingDeserializer<'a> {
 
     fn deserialize_index(
         &mut self,
-        byte_len: usize,
-        num_leaf_nodes: u64,
+        tree: PackedRTree,
         label: impl Into<String>,
     ) -> Result<Counted<'a, IndexInspector>> {
         let start = self.counting_reader.total_bytes_read() as usize;
-        let mut bytes = vec![0; byte_len];
+        let mut bytes = vec![0; tree.index_size() as usize];
         self.counting_reader.read_exact(&mut bytes)?;
         let location = start..self.counting_reader.total_bytes_read() as usize;
-        let item = IndexInspector {
-            tree: PackedRTree::new(num_leaf_nodes),
-            bytes,
-        };
+        let item = IndexInspector { tree, bytes };
         Ok(Counted {
             label: label.into(),
             item,
@@ -50,8 +46,16 @@ impl<'a> CountingDeserializer<'a> {
         &mut self,
         label: impl Into<String>,
     ) -> Result<Counted<'a, D>> {
+        self.read_counted(label, |reader| deserialize_from(reader))
+    }
+
+    fn read_counted<T>(
+        &mut self,
+        label: impl Into<String>,
+        read: impl FnOnce(&mut CountingReader<&'a [u8]>) -> Result<T>,
+    ) -> Result<Counted<'a, T>> {
         let start = self.counting_reader.total_bytes_read() as usize;
-        let item: D = deserialize_from(&mut self.counting_reader)?;
+        let item = read(&mut self.counting_reader)?;
         let location = start..self.counting_reader.total_bytes_read() as usize;
         Ok(Counted {
             label: label.into(),
@@ -77,27 +81,32 @@ pub(crate) struct IndexInspector {
 
 impl Debug for IndexInspector {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let node_size = Node::serialized_size();
         // REVIEW: level # is reversed from the teriminology we use in PackedRTree. What's typical? Is the root level 0 or is the feature row level 0?
-        for (level, level_byte_range) in self.tree.byte_ranges_by_level().into_iter().enumerate() {
-            writeln!(
-                f,
-                "level {level}: {:?}",
-                ByteFormatter(&self.bytes[level_byte_range.clone()])
-            )?;
-            let count = self.bytes[level_byte_range.clone()].chunks(node_size).len();
-            for (chunk_idx, node_chunk) in
-                self.bytes[level_byte_range].chunks(node_size).enumerate()
-            {
-                let last_chunk = chunk_idx == count - 1;
-                let node: Node = deserialize_from(node_chunk).unwrap();
-                if last_chunk {
-                    write!(f, "{node:?}")?;
-                } else {
-                    write!(f, "{node:?}, ")?;
-                }
-            }
-            writeln!(f)?;
+        let node_ranges = self.tree.node_ranges_by_level().to_vec();
+        for (level, (level_byte_range, node_range)) in self
+            .tree
+            .byte_ranges_by_level()
+            .into_iter()
+            .zip(node_ranges)
+            .enumerate()
+        {
+            let level_bytes = &self.bytes[level_byte_range];
+            writeln!(f, "level {level}: {:?}", ByteFormatter(level_bytes))?;
+            let is_leaf_level = self.tree.is_leaf(node_range.start);
+            let nodes: Vec<String> = level_bytes
+                .chunks(self.tree.node_size(node_range.start))
+                .map(|node_bytes| {
+                    let bounds = PackedRTree::bounds(node_bytes).unwrap();
+                    match is_leaf_level {
+                        true => {
+                            let page_offset = PackedRTree::page_offset(node_bytes);
+                            format!("{bounds:?} page @{page_offset}")
+                        }
+                        false => format!("{bounds:?}"),
+                    }
+                })
+                .collect();
+            writeln!(f, "{}", nodes.join(", "))?;
         }
         Ok(())
     }
@@ -149,13 +158,13 @@ impl<'a> Inspector<'a> {
     pub fn new(bytes: &'a [u8]) -> Result<Self> {
         let mut deserializer = CountingDeserializer::new(bytes);
 
-        let header = deserializer.deserialize::<Header>("header")?;
-        let tree = PackedRTree::new(header.item.feature_count);
-        let index = deserializer.deserialize_index(
-            tree.index_size() as usize,
-            header.item.feature_count,
-            "index",
-        )?;
+        let header = deserializer.read_counted("header", |reader| Header::read_from(reader))?;
+        assert_eq!(
+            header.item.dictionary_len(),
+            0,
+            "dictionaries aren't inspected"
+        );
+        let index = deserializer.deserialize_index(header.item.index(), "index")?;
 
         let mut pages = vec![];
         for page_idx in 0..header.item.page_count {
@@ -241,31 +250,34 @@ mod tests {
         let output = format!("{:?}", inspector);
         println!("{}", output);
         let expected = r#"== header ==
-0..17 (17 bytes): 0x[00, 02, 00, 00, 00, 00, 00, 00, 00, 03, 00, 00, 00, 00, 00, 00, 00]:
+0..37 (37 bytes): 0x[67, 6D, 64, 02, 00, 02, 00, 00, 00, 00, 00, 00, 00, 03, 00, 00, 00, 00, 00, 00, 00, 64, 00, 00, 00, 00, 00, 00, 00, D8, 00, 00, 00, 00, 00, 00, 00]:
 Header {
     is_compressed: false,
     page_count: 2,
     feature_count: 3,
+    page_size_goal: 100,
+    dictionary_len: 0,
+    feature_data_len: 216,
 }
 == index ==
-17..129 (112 bytes): 0x[80, 69, 67, FF, 00, D3, CE, FE, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 77, 8E, 06, 00, 0E, 27, 07, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 80, 96, 98, 00, 00, 2D, 31, 01, 00, 00, 00, 00, 00, 00, 00, 00, 40, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 80, 69, 67, FF, 00, D3, CE, FE, 8C, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]:
-level 0: 0x[80, 69, 67, FF, 00, D3, CE, FE, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
-Node { bounds: RECT(-1 -2,11 12), offset: FeatureLocation { page_starting_offset: 0, feature_offset: 0 } }
-level 1: 0x[80, 77, 8E, 06, 00, 0E, 27, 07, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 80, 96, 98, 00, 00, 2D, 31, 01, 00, 00, 00, 00, 00, 00, 00, 00, 40, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 80, 69, 67, FF, 00, D3, CE, FE, 8C, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00]
-Node { bounds: RECT(11 12,11 12), offset: FeatureLocation { page_starting_offset: 0, feature_offset: 0 } }, Node { bounds: RECT(1 2,1 2), offset: FeatureLocation { page_starting_offset: 0, feature_offset: 64 } }, Node { bounds: RECT(-1 -2,-1 -2), offset: FeatureLocation { page_starting_offset: 140, feature_offset: 0 } }
+37..97 (60 bytes): 0x[80, 69, 67, FF, 00, D3, CE, FE, 80, 77, 8E, 06, 00, 0E, 27, 07, 80, 96, 98, 00, 00, 2D, 31, 01, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 80, 69, 67, FF, 00, D3, CE, FE, 8C, 00, 00, 00, 00, 00]:
+level 0: 0x[80, 69, 67, FF, 00, D3, CE, FE, 80, 77, 8E, 06, 00, 0E, 27, 07]
+RECT(-1 -2,11 12)
+level 1: 0x[80, 96, 98, 00, 00, 2D, 31, 01, 80, 77, 8E, 06, 00, 0E, 27, 07, 00, 00, 00, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 80, 69, 67, FF, 00, D3, CE, FE, 8C, 00, 00, 00, 00, 00]
+RECT(1 2,11 12) page @0, RECT(-1 -2,-1 -2) page @140
 
 == page #0 ==
-129..141 (12 bytes): 0x[80, 00, 00, 00, 80, 00, 00, 00, 02, 00, 00, 00]:
+97..109 (12 bytes): 0x[80, 00, 00, 00, 80, 00, 00, 00, 02, 00, 00, 00]:
 PageHeader {
     encoded_page_length: 128,
     decoded_page_length: 128,
     feature_count: 2,
 }
 == feature #0 len ==
-141..149 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
+109..117 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
 56
 == feature #0 ==
-149..205 (56 bytes): 0x[00, 00, 00, 00, 80, 77, 8E, 06, 00, 0E, 27, 07, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 31]:
+117..173 (56 bytes): 0x[00, 00, 00, 00, 80, 77, 8E, 06, 00, 0E, 27, 07, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 31]:
 Feature {
     geometry: POINT(11 12),
     properties: Properties {
@@ -275,10 +287,10 @@ Feature {
     },
 }
 == feature #1 len ==
-205..213 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
+173..181 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
 56
 == feature #1 ==
-213..269 (56 bytes): 0x[00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 30]:
+181..237 (56 bytes): 0x[00, 00, 00, 00, 80, 96, 98, 00, 00, 2D, 31, 01, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 30]:
 Feature {
     geometry: POINT(1 2),
     properties: Properties {
@@ -288,17 +300,17 @@ Feature {
     },
 }
 == page #1 ==
-269..281 (12 bytes): 0x[40, 00, 00, 00, 40, 00, 00, 00, 01, 00, 00, 00]:
+237..249 (12 bytes): 0x[40, 00, 00, 00, 40, 00, 00, 00, 01, 00, 00, 00]:
 PageHeader {
     encoded_page_length: 64,
     decoded_page_length: 64,
     feature_count: 1,
 }
 == feature #0 len ==
-281..289 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
+249..257 (8 bytes): 0x[38, 00, 00, 00, 00, 00, 00, 00]:
 56
 == feature #0 ==
-289..345 (56 bytes): 0x[00, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 32]:
+257..313 (56 bytes): 0x[00, 00, 00, 00, 80, 69, 67, FF, 00, D3, CE, FE, 01, 00, 00, 00, 00, 00, 00, 00, 09, 00, 00, 00, 00, 00, 00, 00, 73, 6F, 6D, 65, 5F, 70, 72, 6F, 70, 0C, 00, 00, 00, 07, 00, 00, 00, 00, 00, 00, 00, 76, 61, 6C, 75, 65, 2D, 32]:
 Feature {
     geometry: POINT(-1 -2),
     properties: Properties {

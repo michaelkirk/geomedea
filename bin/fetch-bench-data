@@ -1,0 +1,8 @@
+#!/bin/sh
+# Downloads the OSM extract used by the benchmarks into bench_data/ (not committed). Requires curl and osmium.
+set -eu
+data_dir="$(cd "$(dirname "$0")/.." && pwd)/bench_data"
+mkdir -p "$data_dir"
+cd "$data_dir"
+[ -f Seattle.osm.pbf ] || curl -fL -o Seattle.osm.pbf https://download.bbbike.org/osm/bbbike/Seattle/Seattle.osm.pbf
+osmium export Seattle.osm.pbf -f geojsonseq -x print_record_separator=false -o seattle.geojsonseq --overwrite

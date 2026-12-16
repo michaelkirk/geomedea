@@ -25,11 +25,12 @@ mod writer;
 
 pub use bounds::Bounds;
 pub use error::{Error, Result};
-use format::{FeatureLocation, PageHeader};
+use format::{Compression, PageHeader};
 pub use geometry::{
     Geometry, GeometryCollection, LineString, LngLat, MultiLineString, MultiPoint, MultiPolygon,
     Point, Polygon,
 };
+use packed_r_tree::PackedRTree;
 pub use reader::{FeatureIter, Reader};
 #[cfg(feature = "writer")]
 pub use writer::Writer;
@@ -44,6 +45,7 @@ use serde::{Deserialize, Serialize};
 
 // How large should we make each page of feature data
 // before starting a new page.
+#[cfg(feature = "writer")]
 pub(crate) const DEFAULT_PAGE_SIZE_GOAL: u64 = 1024 * 64;
 
 // The new `standard()` encoding enables variable int encoding, so we stick with "legacy".
@@ -88,12 +90,99 @@ where
     )?)
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+const MAGIC: [u8; 3] = *b"gmd";
+const FORMAT_VERSION: u8 = 2;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Header {
     is_compressed: bool,
     // REVIEW: do we need page count?
     page_count: u64,
     feature_count: u64,
+    /// Uncompressed bytes per page the writer aimed for. Readers size their HTTP requests by it.
+    page_size_goal: u32,
+    /// Length of the zstd dictionary that follows the index. 0 if pages don't use one.
+    dictionary_len: u32,
+    /// Length of all pages, with their headers.
+    feature_data_len: u64,
+}
+
+impl Header {
+    fn new(is_compressed: bool) -> Self {
+        Self {
+            is_compressed,
+            page_count: 0,
+            feature_count: 0,
+            page_size_goal: 0,
+            dictionary_len: 0,
+            feature_data_len: 0,
+        }
+    }
+
+    pub fn page_size_goal(&self) -> u64 {
+        self.page_size_goal as u64
+    }
+
+    pub fn dictionary_len(&self) -> u64 {
+        self.dictionary_len as u64
+    }
+
+    pub fn feature_data_len(&self) -> u64 {
+        self.feature_data_len
+    }
+
+    /// Levels in the spatial index, including the leaves.
+    pub fn index_depth(&self) -> usize {
+        self.index().node_ranges_by_level().len()
+    }
+
+    /// The spatial index, with one leaf per page.
+    pub(crate) fn index(&self) -> PackedRTree {
+        PackedRTree::new(self.page_count)
+    }
+
+    pub(crate) fn encoded_len() -> u64 {
+        let header = Self::new(false);
+        MAGIC.len() as u64 + 1 + serialized_size(&header).expect("header has a fixed size")
+    }
+
+    /// Where the spatial index begins, right after the header.
+    pub(crate) fn index_offset(&self) -> u64 {
+        Self::encoded_len()
+    }
+
+    pub(crate) fn dictionary_offset(&self) -> u64 {
+        self.index_offset() + self.index().index_size()
+    }
+
+    /// Where the pages begin, after the header, index, and dictionary.
+    pub(crate) fn feature_data_offset(&self) -> u64 {
+        self.dictionary_offset() + self.dictionary_len()
+    }
+
+    #[cfg(feature = "writer")]
+    pub(crate) fn write_to(&self, mut writer: impl std::io::Write) -> Result<()> {
+        writer.write_all(&MAGIC)?;
+        writer.write_all(&[FORMAT_VERSION])?;
+        serialize_into(writer, self)
+    }
+
+    pub(crate) fn read_from(mut reader: impl std::io::Read) -> Result<Self> {
+        let mut preamble = [0u8; 4];
+        reader.read_exact(&mut preamble)?;
+        let [magic @ .., version] = preamble;
+        if magic != MAGIC {
+            return Err(Error::NotGeomedea);
+        }
+        if version != FORMAT_VERSION {
+            return Err(Error::UnsupportedFormatVersion(version));
+        }
+        let header: Self = deserialize_from(reader)?;
+        if !header.is_compressed && header.dictionary_len > 0 {
+            return Err(Error::InvalidHeader("dictionary without compression"));
+        }
+        Ok(header)
+    }
 }
 
 #[cfg(test)]
@@ -148,7 +237,7 @@ mod tests {
             let writer = Writer::new(&mut output, is_compressed).unwrap();
             writer.finish().unwrap();
         }
-        assert_eq!(output.len(), 29);
+        assert_eq!(output.len(), 71);
 
         let reader = Reader::new(output.as_slice()).unwrap();
         assert!(reader.select_all().unwrap().try_next().unwrap().is_none());
@@ -182,13 +271,36 @@ mod tests {
             is_compressed: false,
             page_count: 1,
             feature_count: 3,
+            page_size_goal: 0x10000,
+            dictionary_len: 0x20,
+            feature_data_len: 0x30,
         };
         let mut output = vec![];
-        serialize_into(&mut output, &header).unwrap();
+        header.write_to(&mut output).unwrap();
+        #[rustfmt::skip]
         let expected: &[u8] = &[
-            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00,
+            b'g', b'm', b'd', 0x02,
+            0x00, // is_compressed
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // page_count
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // feature_count
+            0x00, 0x00, 0x01, 0x00, // page_size_goal
+            0x20, 0x00, 0x00, 0x00, // dictionary_len
+            0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // feature_data_len
         ];
         assert_eq!(expected, &output);
+        assert_eq!(Header::encoded_len(), output.len() as u64);
+    }
+
+    #[test]
+    fn reject_unrecognized_preamble() {
+        let mut bytes = test_data::small_pages(4, true);
+
+        bytes[MAGIC.len()] = 3;
+        let err = Reader::new(bytes.as_slice()).unwrap_err();
+        assert!(matches!(err, Error::UnsupportedFormatVersion(3)), "{err:?}");
+
+        bytes[0] = b'x';
+        let err = Reader::new(bytes.as_slice()).unwrap_err();
+        assert!(matches!(err, Error::NotGeomedea), "{err:?}");
     }
 }

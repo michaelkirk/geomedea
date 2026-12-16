@@ -1,22 +1,38 @@
 use crate::feature::Feature;
+use crate::format::invalid_data;
+use crate::geometry::Bounded;
 use crate::io::async_ruszstd::MyRuzstdDecoder;
-use crate::packed_r_tree::{Node, PackedRTree, PackedRTreeHttpReader};
-use crate::{deserialize_from, serialized_size, Bounds, Header, Result, DEFAULT_PAGE_SIZE_GOAL};
-use crate::{FeatureLocation, PageHeader};
+use crate::io::RangeFetcher;
+use crate::packed_r_tree::PackedRTreeHttpReader;
+use crate::PageHeader;
+use crate::{deserialize_from, Bounds, Compression, Header, Result};
+use async_lock::OnceCell;
 use bytes::{Bytes, BytesMut};
-use futures_util::{Stream, StreamExt};
-use std::collections::VecDeque;
+use futures_util::{FutureExt, Stream, StreamExt, TryStreamExt};
+use ruzstd::decoding::FrameDecoder;
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
-use streaming_http_range_client::{HttpClient, HttpRange};
+use streaming_http_range_client::HttpClient;
 
 use crate::asyncio::{AsyncRead, AsyncReadExt, BufReader, Take};
 
+/// How much to fetch along with the header at open. The index follows the header, so this holds its top levels.
+const INITIAL_FETCH_LEN: u64 = 128 * 1024;
+
+/// How many found pages to plan requests for at once.
+const MAX_PAGES_PER_PLAN: usize = 1024;
+
+/// How many index requests, and separately page requests, a query may have in flight by default.
+const DEFAULT_MAX_CONCURRENT_REQUESTS: usize = 8;
+
 #[derive(Debug)]
 pub struct HttpReader {
-    http_client: HttpClient,
+    fetcher: RangeFetcher,
+    max_concurrent_requests: usize,
     header: Header,
+    compression: LazyCompression,
 }
 
 impl HttpReader {
@@ -31,86 +47,118 @@ impl HttpReader {
         Self::new(http_client).await
     }
 
+    /// Reads the header and the top of the index in one request.
     async fn new(mut http_client: HttpClient) -> Result<Self> {
-        trace!("starting: opening http reader, reading header");
-
-        // TODO: Figure out how big this should be
-        fn estimate_index_size(levels: u32) -> usize {
-            let nodes: usize = (0..levels).map(|level| 16usize.pow(level)).sum();
-            nodes * Node::serialized_size()
-        }
-
-        let overfetch_by = estimate_index_size(3) as u64;
-        http_client
-            .set_range(0..(Self::header_size() + overfetch_by))
+        let initial_len = Header::encoded_len() + INITIAL_FETCH_LEN;
+        http_client.set_range(0..initial_len).await?;
+        let mut prefix = Vec::with_capacity(initial_len as usize);
+        (&mut http_client)
+            .take(initial_len)
+            .read_to_end(&mut prefix)
             .await?;
-        let mut header_bytes = vec![0u8; Self::header_size() as usize];
-
-        http_client.read_exact(&mut header_bytes).await?;
-        let header = deserialize_from(&*header_bytes)?;
+        let header = Header::read_from(prefix.as_slice())?;
+        let fetcher = RangeFetcher::new(http_client, Bytes::from(prefix));
+        let compression = LazyCompression::new(&header, fetcher.clone());
         Ok(Self {
-            http_client,
+            fetcher,
+            max_concurrent_requests: DEFAULT_MAX_CONCURRENT_REQUESTS,
             header,
+            compression,
         })
     }
 
-    // TODO: usize?
-    fn header_size() -> u64 {
-        let header = Header::default();
-        serialized_size(&header)
-            .expect("calculation of serialization size of default header should succeed")
-    }
-
     pub async fn select_all(&mut self) -> Result<FeatureStream> {
-        let mut http_client = self.http_client.split_off();
-
-        let features_count = self.header.feature_count;
-        if features_count == 0 {
-            warn!("features_count == 0");
+        let compression = self.compression.get().await?;
+        let feature_start = self.header.feature_data_offset();
+        let mut http_client = self.fetcher.new_client();
+        if self.header.feature_data_len() > 0 {
+            http_client
+                .set_range(feature_start..feature_start + self.header.feature_data_len())
+                .await?;
         }
-        let index_size = PackedRTree::new(features_count).index_size();
-
-        // fast forward over index, and request all the feature data.
-        let feature_base = Self::header_size() + index_size;
-        debug!("features_count: {features_count:?} index_size: {index_size:?} feature_base: {feature_base:?}");
-        http_client
-            .seek_to_range(HttpRange::RangeFrom(feature_base..))
-            .await?;
-
-        let select_all = SelectAll::new(features_count);
-        let stream = Selection::SelectAll(select_all)
-            .into_feature_buffer_stream(self.header.is_compressed, http_client);
+        let stream = SelectAll::new(self.header.feature_count)
+            .into_feature_buffer_stream(compression, http_client);
         Ok(FeatureStream::new(stream))
     }
 
     pub async fn select_bbox(&mut self, bounds: &Bounds) -> Result<FeatureStream> {
-        let http_client = self.http_client.split_off();
+        let index_reader = PackedRTreeHttpReader::new(
+            self.header.index(),
+            self.fetcher.clone(),
+            self.header.index_offset(),
+            self.header.feature_data_len(),
+            self.max_concurrent_requests,
+        );
+        let runs = PageRun::plan(
+            index_reader.select_bbox(bounds),
+            self.header.page_size_goal(),
+        );
 
-        let feature_count = self.header.feature_count;
-        if feature_count == 0 {
-            warn!("features_count == 0");
-        }
-        debug!("feature_count: {feature_count:?}");
-        let index_starting_offset = Self::header_size();
-
-        let mut index_reader =
-            PackedRTreeHttpReader::new(feature_count, http_client, index_starting_offset);
-        let feature_locations = index_reader.select_bbox(bounds);
-        let feature_start = index_starting_offset + index_reader.tree().index_size();
-        let http_client = index_reader.into_http_client();
-        // debug!("feature_locations: {feature_locations:?}");
-
-        let select_bbox = SelectBbox::new(feature_start, feature_locations);
-        let stream = Selection::SelectBbox(select_bbox)
-            .into_feature_buffer_stream(self.header.is_compressed, http_client);
-        Ok(FeatureStream::new(stream))
+        let feature_start = self.header.feature_data_offset();
+        let fetcher = self.fetcher.clone();
+        let compression = self.compression.clone();
+        let page_fetches = runs.map_ok(move |run| {
+            run.fetch(fetcher.clone(), feature_start, compression.clone())
+                .boxed_local()
+        });
+        // Takes an idle request slot while the index is still being searched.
+        let dictionary_fetch = self.compression.clone().prefetch().boxed_local();
+        let stream = futures_util::stream::once(std::future::ready(Ok(dictionary_fetch)))
+            .chain(page_fetches)
+            .try_buffer_unordered(self.max_concurrent_requests)
+            .map_ok(|features| futures_util::stream::iter(features).map(Ok))
+            .try_flatten();
+        Ok(FeatureStream::within(stream, bounds.clone()))
     }
 
-    pub fn http_client(&self) -> &HttpClient {
-        &self.http_client
+    /// Limits how many index requests, and separately page requests, a query may have in flight.
+    pub fn set_max_concurrent_requests(&mut self, max_concurrent_requests: usize) {
+        self.max_concurrent_requests = max_concurrent_requests;
     }
+
     pub fn header(&self) -> &Header {
         &self.header
+    }
+}
+
+/// How pages are compressed, fetching the dictionary the first time it's needed.
+#[derive(Debug, Clone)]
+struct LazyCompression {
+    is_compressed: bool,
+    /// Where the dictionary is in the file.
+    dictionary: Range<u64>,
+    fetcher: RangeFetcher,
+    loaded: Arc<OnceCell<Compression>>,
+}
+
+impl LazyCompression {
+    fn new(header: &Header, fetcher: RangeFetcher) -> Self {
+        Self {
+            is_compressed: header.is_compressed,
+            dictionary: header.dictionary_offset()..header.feature_data_offset(),
+            fetcher,
+            loaded: Arc::new(OnceCell::new()),
+        }
+    }
+
+    async fn get(&self) -> Result<Compression> {
+        let compression = self
+            .loaded
+            .get_or_try_init(|| async {
+                let dictionary = match self.dictionary.is_empty() {
+                    true => vec![],
+                    false => self.fetcher.fetch(self.dictionary.clone()).await?.to_vec(),
+                };
+                Compression::new(self.is_compressed, dictionary)
+            })
+            .await?;
+        Ok(compression.clone())
+    }
+
+    /// Loads the dictionary, yielding no features.
+    async fn prefetch(self) -> Result<Vec<Bytes>> {
+        self.get().await?;
+        Ok(vec![])
     }
 }
 
@@ -118,116 +166,135 @@ struct SelectAll {
     features_left_in_document: u64,
 }
 
-struct SelectBbox {
-    feature_start: u64,
-    current_batch: VecDeque<FeatureLocation>,
-    feature_locations: Box<dyn Stream<Item = Result<FeatureLocation>> + Unpin>,
-    first_item_of_next_batch: Option<FeatureLocation>,
+/// Nearby pages fetched with a single request.
+struct PageRun {
+    /// Within the feature data.
+    range: Range<u64>,
+    /// The pages wanted from `range`, in order.
+    pages: Vec<Range<u64>>,
 }
 
-impl SelectBbox {
-    fn new(
-        feature_start: u64,
-        feature_locations: impl Stream<Item = Result<FeatureLocation>> + 'static,
-    ) -> Self {
-        Self {
-            feature_locations: Box::new(Box::pin(feature_locations)),
-            feature_start,
-            current_batch: VecDeque::new(),
-            first_item_of_next_batch: None,
-        }
-    }
-
-    /// Returns the location of the Feature as well as a suggested byte range within the Feature buffer
-    /// if a request needs to be made.
-    async fn next_feature_location(&mut self) -> Result<Option<(FeatureLocation, Range<u64>)>> {
-        if self.current_batch.is_empty() {
-            // Else determine next batch
-            let mut prev_page_starting_offset = None;
-
-            if let Some(first_item_of_next_batch) = self.first_item_of_next_batch.take() {
-                prev_page_starting_offset = Some(first_item_of_next_batch.page_starting_offset);
-                self.current_batch.push_back(first_item_of_next_batch)
-            }
-
-            while let Some(next) = self.feature_locations.next().await.transpose()? {
-                let Some(batch_starting_offset) = prev_page_starting_offset else {
-                    // starting a new batch
-                    assert!(self.current_batch.is_empty());
-                    prev_page_starting_offset = Some(next.page_starting_offset);
-                    self.current_batch.push_back(next);
-                    continue;
-                };
-
-                let close_enough = DEFAULT_PAGE_SIZE_GOAL * 2;
-                if next.page_starting_offset < batch_starting_offset + close_enough {
-                    // It's close enough, add it to the batch
-                    prev_page_starting_offset = Some(next.page_starting_offset);
-                    self.current_batch.push_back(next);
-                } else {
-                    self.first_item_of_next_batch = Some(next);
-                    break;
+impl PageRun {
+    /// Groups pages as they're found, merging those at most `max_gap` bytes apart into one run.
+    fn plan(
+        pages: impl Stream<Item = Result<Range<u64>>> + 'static,
+        max_gap: u64,
+    ) -> impl Stream<Item = Result<Self>> {
+        async_stream::try_stream! {
+            for await found in pages.ready_chunks(MAX_PAGES_PER_PLAN) {
+                let mut found = found.into_iter().collect::<Result<Vec<_>>>()?;
+                found.sort_by_key(|page| page.start);
+                for run in Self::merge(found, max_gap) {
+                    yield run;
                 }
             }
         }
+    }
 
-        let Some(end_of_last_in_batch) = self.current_batch.back().map(|last_in_batch| {
-            last_in_batch.page_starting_offset + (DEFAULT_PAGE_SIZE_GOAL as f64 * 1.1) as u64
-        }) else {
-            return Ok(None);
-        };
-        let next = self
-            .current_batch
-            .pop_front()
-            .expect("if there is a back, there is also a front");
+    /// Groups pages, in file order, merging those at most `max_gap` bytes apart.
+    fn merge(pages: Vec<Range<u64>>, max_gap: u64) -> Vec<Self> {
+        let mut runs: Vec<Self> = vec![];
+        for page in pages {
+            if let Some(run) = runs.last_mut() {
+                if run.try_extend(&page, max_gap) {
+                    continue;
+                }
+            }
+            runs.push(Self {
+                range: page.clone(),
+                pages: vec![page],
+            });
+        }
+        runs
+    }
 
-        let start_of_batch = next.page_starting_offset;
-        Ok(Some((next, start_of_batch..end_of_last_in_batch)))
+    /// Adds the page if it starts within `max_gap` of the run.
+    fn try_extend(&mut self, page: &Range<u64>, max_gap: u64) -> bool {
+        debug_assert!(self.range.end <= page.start, "in file order");
+        if page.start > self.range.end + max_gap {
+            return false;
+        }
+        self.range.end = page.end;
+        self.pages.push(page.clone());
+        true
+    }
+
+    /// Fetches the run's bytes, returning the encoded features of its pages.
+    async fn fetch(
+        self,
+        fetcher: RangeFetcher,
+        feature_start: u64,
+        compression: LazyCompression,
+    ) -> Result<Vec<Bytes>> {
+        let (bytes, compression) = futures_util::future::try_join(
+            fetcher.fetch(feature_start + self.range.start..feature_start + self.range.end),
+            compression.get(),
+        )
+        .await?;
+
+        let mut features = vec![];
+        for page in self.pages {
+            let page_bytes = bytes.slice(
+                (page.start - self.range.start) as usize..(page.end - self.range.start) as usize,
+            );
+            let (header, content) = PageHeader::split_page(page_bytes)?;
+            let decoded = compression.decode_page(content, header.decoded_page_length())?;
+            Self::split_features(decoded, &mut features)?;
+        }
+        Ok(features)
+    }
+
+    /// Appends each feature in a page's decoded content.
+    fn split_features(decoded: Bytes, features: &mut Vec<Bytes>) -> Result<()> {
+        let mut pos = 0;
+        while pos < decoded.len() {
+            let len_end = pos + 8;
+            let len_bytes = decoded
+                .get(pos..len_end)
+                .ok_or_else(|| invalid_data("page ended inside a feature's length"))?;
+            let feature_len = u64::from_le_bytes(len_bytes.try_into().expect("8 bytes")) as usize;
+            pos = len_end + feature_len;
+            if pos > decoded.len() {
+                return Err(invalid_data("feature extends past the end of its page"));
+            }
+            features.push(decoded.slice(len_end..pos));
+        }
+        Ok(())
     }
 }
 
 #[derive(Debug)]
 struct AsyncPageReader {
-    current_page: Option<CurrentPage>,
-    is_compressed: bool,
-}
-
-#[derive(Debug)]
-struct CurrentPage {
-    /// None before current page is set
-    page_starting_offset: Option<u64>,
-    page_decoder: Box<dyn AsyncPageDecoder>,
+    /// Only taken while advancing to the next page.
+    page_decoder: Option<Box<dyn AsyncPageDecoder>>,
+    compression: Compression,
 }
 
 #[async_trait::async_trait(?Send)]
 trait AsyncPageDecoder: std::fmt::Debug + AsyncRead + Unpin {
     fn was_read_to_end(&self) -> bool;
-    async fn ff_to_feature_offset(&mut self, offset_within_page: u32) -> Result<()>;
     fn into_inner(self: Box<Self>) -> HttpClient;
 }
 
 #[derive(Debug)]
 struct ZstdPageDecoder {
     zstd_decoder: Take<MyRuzstdDecoder<BufReader<Take<HttpClient>>>>,
-    decoded_page_length: u32,
 }
 
 impl ZstdPageDecoder {
     // MJK DEBUG:  decoded_page_length = 0, first time through as part of init
     // MJK DEBUG:  decoded_page_length = 156
-    fn new(http_client: Take<HttpClient>, decoded_page_length: u32) -> Self {
+    fn new(
+        http_client: Take<HttpClient>,
+        decoded_page_length: u32,
+        frame_decoder: FrameDecoder,
+    ) -> Self {
         // TODO: implement BufReader for http_client?
         let buffered = BufReader::new(http_client);
         // let zstd_decoder = ZstdDecoder::new(buffered).take(decoded_page_length as u64);
-        let zstd_decoder = MyRuzstdDecoder::new(buffered).take(decoded_page_length as u64);
-        Self {
-            decoded_page_length,
-            zstd_decoder,
-        }
-    }
-
-    fn offset_within_page(&self) -> u32 {
-        self.decoded_page_length - self.zstd_decoder.limit() as u32
+        let zstd_decoder =
+            MyRuzstdDecoder::new(buffered, frame_decoder).take(decoded_page_length as u64);
+        Self { zstd_decoder }
     }
 }
 
@@ -256,21 +323,6 @@ impl AsyncRead for ZstdPageDecoder {
 
 #[async_trait::async_trait(?Send)]
 impl AsyncPageDecoder for ZstdPageDecoder {
-    async fn ff_to_feature_offset(&mut self, offset_within_page: u32) -> Result<()> {
-        assert!(
-            offset_within_page >= self.offset_within_page(),
-            "shouldn't rewind"
-        );
-        let distance = offset_within_page - self.offset_within_page();
-        let skipped = crate::asyncio::copy(
-            &mut (&mut self.zstd_decoder).take(distance as u64),
-            &mut crate::asyncio::sink(),
-        )
-        .await?;
-        assert_eq!(skipped, distance as u64);
-        Ok(())
-    }
-
     fn was_read_to_end(&self) -> bool {
         self.zstd_decoder.get_ref().get_ref().buffer().is_empty() && self.zstd_decoder.limit() == 0
     }
@@ -287,39 +339,16 @@ impl AsyncPageDecoder for ZstdPageDecoder {
 #[derive(Debug)]
 struct UncompressedPageDecoder {
     inner: Take<HttpClient>,
-    encoded_page_length: u32,
 }
 
 impl UncompressedPageDecoder {
     fn new(inner: Take<HttpClient>) -> Self {
-        Self {
-            encoded_page_length: inner.limit() as u32,
-            inner,
-        }
-    }
-
-    fn offset_within_page(&self) -> u32 {
-        self.encoded_page_length - self.inner.limit() as u32
+        Self { inner }
     }
 }
 
 #[async_trait::async_trait(?Send)]
 impl AsyncPageDecoder for UncompressedPageDecoder {
-    async fn ff_to_feature_offset(&mut self, offset_within_page: u32) -> Result<()> {
-        assert!(
-            offset_within_page >= self.offset_within_page(),
-            "shouldn't rewind"
-        );
-        let distance = offset_within_page - self.offset_within_page();
-        let skipped = crate::asyncio::copy(
-            &mut (&mut self.inner).take(distance as u64),
-            &mut crate::asyncio::sink(),
-        )
-        .await?;
-        assert_eq!(skipped, distance as u64);
-        Ok(())
-    }
-
     fn was_read_to_end(&self) -> bool {
         self.inner.limit() == 0
     }
@@ -353,168 +382,43 @@ impl AsyncRead for UncompressedPageDecoder {
 
 fn new_page_decoder(
     inner: Take<HttpClient>,
-    is_compressed: bool,
+    compression: &Compression,
     decoded_page_length: u32,
 ) -> Box<dyn AsyncPageDecoder> {
-    if is_compressed {
-        Box::new(ZstdPageDecoder::new(inner, decoded_page_length))
-    } else {
-        Box::new(UncompressedPageDecoder::new(inner))
+    match compression {
+        Compression::None => Box::new(UncompressedPageDecoder::new(inner)),
+        Compression::Zstd | Compression::ZstdWithDictionary(_) => Box::new(ZstdPageDecoder::new(
+            inner,
+            decoded_page_length,
+            compression.frame_decoder(),
+        )),
     }
 }
 
 impl AsyncPageReader {
-    fn new(is_compressed: bool, reader: HttpClient) -> Self {
+    fn new(compression: Compression, reader: HttpClient) -> Self {
         // "fake" initial page decoder with an empty reader.
-        let page_decoder = new_page_decoder(reader.take(0), is_compressed, 0);
-
-        let current_page = Some(CurrentPage {
-            page_starting_offset: None,
-            page_decoder,
-        });
-
+        let page_decoder = new_page_decoder(reader.take(0), &compression, 0);
         Self {
-            current_page,
-            is_compressed,
+            page_decoder: Some(page_decoder),
+            compression,
         }
     }
 
-    async fn ff_to_location(
-        &mut self,
-        feature_start: u64,
-        location: FeatureLocation,
-        batch_range: Range<u64>,
-    ) -> Result<()> {
-        let overfetch = batch_range.end - batch_range.start;
-
-        // First get to the right page.
-        let (mut page_decoder, page_starting_offset) = match self
-            .current_page
-            .take()
-            .expect("current_page is always replaced")
-        {
-            CurrentPage {
-                page_decoder,
-                page_starting_offset: None,
-            } => {
-                debug!("first content read - we haven't started any page yet.");
-                let mut http_client: HttpClient = page_decoder.into_inner();
-                let page_header_start = feature_start + location.page_starting_offset;
-
-                debug!("page_header overfetch: {overfetch:?}");
-                let page_header_end = page_header_start + PageHeader::serialized_size() as u64;
-                let page_header_range = HttpRange::Range(page_header_start..page_header_end);
-                if http_client.contains(&page_header_range) {
-                    http_client.seek_to_range(page_header_range).await?;
-                } else {
-                    let page_header_range =
-                        HttpRange::Range(page_header_start..page_header_end + overfetch);
-                    http_client.seek_to_range(page_header_range).await?;
-                }
-
-                let mut bytes = vec![0; PageHeader::serialized_size()];
-                http_client.read_exact(&mut bytes).await?;
-                let page_header: PageHeader = deserialize_from(&*bytes)?;
-
-                let page_content_end = page_header_end + page_header.encoded_page_length() as u64;
-                let page_content_range = HttpRange::Range(page_header_end..page_content_end);
-                if http_client.contains(&page_content_range) {
-                    http_client.seek_to_range(page_content_range).await?;
-                } else {
-                    let page_content_range =
-                        HttpRange::Range(page_header_end..page_content_end + overfetch);
-                    http_client.seek_to_range(page_content_range).await?;
-                }
-                (
-                    new_page_decoder(
-                        http_client.take(page_header.encoded_page_length() as u64),
-                        self.is_compressed,
-                        page_header.decoded_page_length(),
-                    ),
-                    location.page_starting_offset,
-                )
-            }
-            CurrentPage {
-                page_decoder,
-                page_starting_offset: Some(page_starting_offset),
-            } if page_starting_offset == location.page_starting_offset => {
-                trace!("We've already started reading into the correct page.");
-                (page_decoder, page_starting_offset)
-            }
-            CurrentPage {
-                page_decoder,
-                page_starting_offset: Some(page_starting_offset),
-            } => {
-                debug!(
-                    "We're currently reading an earlier page, and need to fast forward to the proper page."
-                );
-                assert!(
-                    location.page_starting_offset > page_starting_offset,
-                    "Trying to fast forward to page {location:?} from current page with starting offset {page_starting_offset}"
-                );
-                let mut http_client: HttpClient = page_decoder.into_inner();
-                let page_header_start = feature_start + location.page_starting_offset;
-                let page_header_end = page_header_start + PageHeader::serialized_size() as u64;
-
-                let page_header_range = HttpRange::Range(page_header_start..page_header_end);
-                if http_client.contains(&page_header_range) {
-                    http_client.seek_to_range(page_header_range).await?;
-                } else {
-                    let page_header_range =
-                        HttpRange::Range(page_header_start..page_header_end + overfetch);
-                    http_client.seek_to_range(page_header_range).await?;
-                }
-
-                let mut bytes = vec![0; PageHeader::serialized_size()];
-                http_client.read_exact(&mut bytes).await?;
-                let page_header: PageHeader = deserialize_from(&*bytes)?;
-
-                let page_content_end = page_header_end + page_header.encoded_page_length() as u64;
-                let page_content_range = HttpRange::Range(page_header_end..page_content_end);
-                if http_client.contains(&page_content_range) {
-                    http_client.seek_to_range(page_content_range).await?;
-                } else {
-                    let page_content_range =
-                        HttpRange::Range(page_header_end..page_content_end + overfetch);
-                    http_client.seek_to_range(page_content_range).await?;
-                }
-                (
-                    new_page_decoder(
-                        http_client.take(page_header.encoded_page_length() as u64),
-                        self.is_compressed,
-                        page_header.decoded_page_length(),
-                    ),
-                    location.page_starting_offset,
-                )
-            }
-        };
-
-        page_decoder
-            .ff_to_feature_offset(location.feature_offset)
-            .await?;
-
-        self.current_page = Some(CurrentPage {
-            page_decoder,
-            page_starting_offset: Some(page_starting_offset),
-        });
-        Ok(())
+    fn page_decoder(&mut self) -> &mut Box<dyn AsyncPageDecoder> {
+        self.page_decoder.as_mut().expect("always replaced")
     }
 
     fn current_page_was_read_to_end(&self) -> bool {
-        let curent_page = self
-            .current_page
+        self.page_decoder
             .as_ref()
-            .expect("always replaced or poisoned");
-        curent_page.page_decoder.was_read_to_end()
+            .expect("always replaced")
+            .was_read_to_end()
     }
 
     async fn next_page(&mut self) -> Result<()> {
         assert!(self.current_page_was_read_to_end());
-        let CurrentPage {
-            page_starting_offset: _,
-            page_decoder,
-        } = self.current_page.take().expect("always replaced");
-
+        let page_decoder = self.page_decoder.take().expect("always replaced");
         let mut http_client: HttpClient = page_decoder.into_inner();
 
         let mut page_header_buffer = vec![0u8; PageHeader::serialized_size()];
@@ -528,14 +432,11 @@ impl AsyncPageReader {
         let reader = http_client.take(next_page_header.encoded_page_length() as u64);
         let next_page_decoder = new_page_decoder(
             reader,
-            self.is_compressed,
+            &self.compression,
             next_page_header.decoded_page_length(),
         );
 
-        self.current_page = Some(CurrentPage {
-            page_starting_offset: None, // FIXME: Do I care? Maybe I will for SelectBBox Does this need to be on pageHeader, or I can use CountingReader
-            page_decoder: next_page_decoder,
-        });
+        self.page_decoder = Some(next_page_decoder);
         Ok(())
     }
 }
@@ -547,22 +448,7 @@ impl AsyncRead for AsyncPageReader {
         cx: &mut Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        let CurrentPage {
-            mut page_decoder,
-            page_starting_offset,
-        } = self
-            .current_page
-            .take()
-            .expect("current_page is always replaced");
-
-        let poll_result = Pin::new(&mut page_decoder).poll_read(cx, buf);
-
-        self.current_page = Some(CurrentPage {
-            page_decoder,
-            page_starting_offset,
-        });
-
-        poll_result
+        Pin::new(self.page_decoder()).poll_read(cx, buf)
     }
 }
 
@@ -574,22 +460,7 @@ impl AsyncRead for AsyncPageReader {
         buf: &mut [u8],
     ) -> Poll<std::io::Result<usize>> {
         debug!("AsyncPageReader.poll_read");
-        let CurrentPage {
-            mut page_decoder,
-            page_starting_offset,
-        } = self
-            .current_page
-            .take()
-            .expect("current_page is always replaced");
-
-        let poll_result = Pin::new(&mut page_decoder).poll_read(cx, buf);
-
-        self.current_page = Some(CurrentPage {
-            page_decoder,
-            page_starting_offset,
-        });
-
-        poll_result
+        Pin::new(self.page_decoder()).poll_read(cx, buf)
     }
 }
 
@@ -604,26 +475,16 @@ impl SelectAll {
     }
 }
 
-enum Selection {
-    SelectAll(SelectAll),
-    SelectBbox(SelectBbox),
-}
-
-impl Selection {
+impl SelectAll {
     pub fn into_feature_buffer_stream(
         mut self,
-        is_compressed: bool,
+        compression: Compression,
         http_client: HttpClient,
     ) -> impl Stream<Item = Result<Bytes>> {
-        let mut page_reader = AsyncPageReader::new(is_compressed, http_client);
+        let mut page_reader = AsyncPageReader::new(compression, http_client);
         async_stream::try_stream! {
-            loop {
-                match self.next_feature_buffer(&mut page_reader).await? {
-                    None => break,
-                    Some(feature) => {
-                        yield feature
-                    }
-                }
+            while let Some(feature) = self.next_feature_buffer(&mut page_reader).await? {
+                yield feature
             }
         }
     }
@@ -632,38 +493,16 @@ impl Selection {
         &mut self,
         page_reader: &mut AsyncPageReader,
     ) -> Result<Option<Bytes>> {
-        trace!("");
-        match self {
-            Selection::SelectAll(select_all) => {
-                if select_all.features_left_in_document == 0 {
-                    // TODO: restore this assert on wasm32
-                    #[cfg(not(target_arch = "wasm32"))]
-                    debug_assert!(page_reader.read_u8().await.is_err(), "should be empty");
-                    return Ok(None);
-                }
-
-                if page_reader.current_page_was_read_to_end() {
-                    page_reader.next_page().await?;
-                }
-
-                select_all.features_left_in_document -= 1;
-            }
-            Selection::SelectBbox(select_bbox) => {
-                let Some((next_location, feature_batch_range)) =
-                    select_bbox.next_feature_location().await?
-                else {
-                    return Ok(None);
-                };
-
-                page_reader
-                    .ff_to_location(
-                        select_bbox.feature_start,
-                        next_location,
-                        feature_batch_range,
-                    )
-                    .await?;
-            }
+        if self.features_left_in_document == 0 {
+            // TODO: restore this assert on wasm32
+            #[cfg(not(target_arch = "wasm32"))]
+            debug_assert!(page_reader.read_u8().await.is_err(), "should be empty");
+            return Ok(None);
         }
+        if page_reader.current_page_was_read_to_end() {
+            page_reader.next_page().await?;
+        }
+        self.features_left_in_document -= 1;
 
         let mut len_bytes = [0u8; 8];
         page_reader.read_exact(&mut len_bytes).await?;
@@ -691,6 +530,16 @@ impl FeatureStream {
             inner: Box::new(Box::pin(inner)),
         }
     }
+
+    /// Drops features the index matched only through their page's bounds.
+    fn within(stream: impl Stream<Item = Result<Bytes>> + 'static, bounds: Bounds) -> Self {
+        let inner = Self::new(stream).inner.try_filter(move |feature| {
+            std::future::ready(feature.geometry().bounds().intersects(&bounds))
+        });
+        Self {
+            inner: Box::new(inner),
+        }
+    }
 }
 
 impl Stream for FeatureStream {
@@ -706,7 +555,31 @@ impl Stream for FeatureStream {
 mod test {
     use super::*;
     use crate::feature::PropertyValue;
-    use crate::{ensure_logging, wkt, Geometry, LngLat};
+    use crate::geometry::Bounded;
+    use crate::{ensure_logging, wkt, Error, Geometry, LngLat, FORMAT_VERSION, MAGIC};
+
+    #[tokio::test]
+    async fn rejects_unsupported_version_before_parsing_header() {
+        let with_garbage_header = |version: u8| {
+            let mut bytes = MAGIC.to_vec();
+            bytes.push(version);
+            bytes.extend([0xff; 1024]);
+            bytes
+        };
+
+        let err = HttpReader::test_reader(&with_garbage_header(FORMAT_VERSION))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::BincodeDecode(_)), "{err:?}");
+
+        let err = HttpReader::test_reader(&with_garbage_header(255))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::UnsupportedFormatVersion(255)),
+            "{err:?}"
+        );
+    }
 
     #[tokio::test]
     async fn select_all_uncompressed() {
@@ -800,5 +673,46 @@ mod test {
             count += 1;
         }
         assert_eq!(count, 140);
+    }
+
+    #[tokio::test]
+    async fn dictionary() {
+        ensure_logging();
+        let bytes = crate::test_data::small_pages_with_dictionary(1000);
+
+        let mut reader = HttpReader::test_reader(&bytes).await.unwrap();
+        assert!(reader.header().dictionary_len() > 0);
+        let features: Vec<_> = reader.select_all().await.unwrap().collect().await;
+        let features = features.into_iter().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(features.len(), 1000);
+
+        let bounds = wkt!(RECT(100 100,199 199));
+        let mut reader = HttpReader::test_reader(&bytes).await.unwrap();
+        let features: Vec<_> = reader.select_bbox(&bounds).await.unwrap().collect().await;
+        let features = features.into_iter().collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(features.len(), 100);
+        for feature in features {
+            assert!(bounds.intersects(&feature.geometry().bounds()));
+        }
+    }
+
+    #[tokio::test]
+    async fn bbox_matches_brute_force() {
+        let features = crate::test_data::grid_features();
+        let bytes = crate::test_data::write_with_index(&features);
+        for bounds in crate::test_data::grid_queries() {
+            let mut reader = HttpReader::test_reader(&bytes).await.unwrap();
+            let mut stream = reader.select_bbox(&bounds).await.unwrap();
+            let mut names = vec![];
+            while let Some(feature) = stream.next().await {
+                names.push(crate::test_data::feature_name(&feature.unwrap()));
+            }
+            names.sort();
+            assert_eq!(
+                names,
+                crate::test_data::expected_names(&features, &bounds),
+                "{bounds:?}"
+            );
+        }
     }
 }

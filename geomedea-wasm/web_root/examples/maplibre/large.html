@@ -38,8 +38,8 @@
     window.getFeatureCollection = async (bbox) => {
         await init("../../js/geomedea/geomedea_bg.wasm");
 
-        const input = "https://d3imsg4yynhh83.cloudfront.net/test-data/population_areas.geomedea"
-        // const input = "http://localhost:8001/files/population_areas.geomedea"
+        const input = "https://d3imsg4yynhh83.cloudfront.net/test-data/population_areas-v2.geomedea"
+        // const input = "http://localhost:8001/files/population_areas-v2.geomedea"
         const httpReader = new wasm.HttpReader(input);
         console.log('bbox', bbox);
         const featureCollectionString = await httpReader.select_bbox(bbox.maxY, bbox.maxX, bbox.minY, bbox.minX);
@@ -214,7 +214,7 @@
     </script>
     <p>
         This is a map of every census block in the USA, including its
-        population. The entire file is 3.7GB, but Geomedea fetches only
+        population. The entire file is 3.4GB, but Geomedea fetches only
         the tiny subset of data that intersects with the bounding box (drawn
         in blue). Pan the map to move the query's bounding box.
     </p>

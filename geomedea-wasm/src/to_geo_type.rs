@@ -61,7 +61,7 @@ impl ToGeoType for Polygon {
     fn to_geo_type(&self) -> Self::Output {
         let exterior = self
             .rings()
-            .get(0)
+            .first()
             .unwrap_or(&LineString::new(vec![]))
             .to_geo_type();
         let interiors = self.rings()[1..]
